@@ -9,7 +9,7 @@ Estimates VRCFT Unified Expression brow parameters from eye tracking, lower face
 ## Requirements
 
 - Python 3.11+
-- An OpenXR runtime active before launch (SteamVR, Oculus, WMR, Pico, or any compliant runtime)
+- SteamVR (required for head motion tracking; other runtimes fall back to no head tracking)
 - [VRCFaceTracking](https://github.com/benaclejames/VRCFaceTracking) (VRCFT) for eye/face input
 - Microphone (optional, improves prosody-driven brow movement)
 
@@ -35,13 +35,13 @@ python -m ws_server.server --model models/browsync.onnx --no-tui
 python -m ws_server.server --port 7721
 ```
 
-> **Note:** SteamVR (and most OpenXR runtimes) require a valid graphics context even for pose-only use. Start your VR application before launching BrowSync, or head motion tracking will be disabled and the server will fall back to a lower inference mode.
+> **Note:** Head motion tracking uses SteamVR via OpenVR's background mode — BrowSync does not need a graphics context, but SteamVR must already be running. If SteamVR is not running when BrowSync starts, head tracking is disabled and the server falls back to a lower inference mode automatically.
 
 ---
 
 ## VRCFT Module
 
-`BrowSyncModule/` contains the C# plugin that connects VRCFT to the Python server. It handles the WebSocket connection, receives inferred brow values, and writes them into VRCFT's `UnifiedTracking` shape buffer so VRChat picks them up via OSC.
+`BrowSyncModule/` contains the C# plugin that connects VRCFT to the Python server. Each frame it sends current eye/face expression data to the server and receives inferred brow values in return, writing them into VRCFT's `UnifiedTracking` shape buffer so VRChat picks them up via OSC.
 
 The module deliberately only writes brow shapes — it does **not** claim eye tracking or lower-face data. This means it stacks cleanly with whatever eye/face tracker you already use in VRCFT.
 
@@ -84,13 +84,14 @@ The TUI launches automatically unless `--no-tui` is passed. It shows live infere
 |-----|--------|
 | `q` | Quit |
 | `r` | Recalibrate head tracking neutral pose |
+| `d` | Donate current session to HF Hub (Quest Pro users) |
 | `Ctrl+L` | Toggle dev log |
 
 ---
 
 ## Inference Modes
 
-The server selects the best available mode automatically and degrades gracefully as sources become unavailable. VRCFT data is considered stale after 0.5 seconds.
+The server selects the best available mode automatically and degrades gracefully as sources become unavailable. VRCFT data is considered stale after 0.5 seconds. A source must be absent for 300ms before the mode degrades (hysteresis), and mode transitions blend over 150ms to prevent visible brow snapping.
 
 | Mode | Eye + Face | Mic | Head | ML Model |
 |------|-----------|-----|------|----------|
@@ -100,7 +101,7 @@ The server selects the best available mode automatically and degrades gracefully
 | `head_only` | — | — | ✓ | — |
 | `noise_only` | — | — | — | — |
 
-`noise_only` outputs procedural animation to prevent the avatar from freezing when no sources are available.
+`noise_only` outputs procedural animation to prevent the avatar from freezing. In this mode the VRCFT module zeros all brow shapes rather than applying the noise to the avatar.
 
 ---
 
@@ -183,6 +184,7 @@ Pushed at ~90fps regardless of whether the client sends frames.
 | `{"type": "recalibrate_head"}` | Restart head neutral pose calibration | `{"type": "recalibrate_head_ack"}` |
 | `{"type": "set_mode", "mode": "rules_only"}` | Force a specific inference mode | `{"type": "mode_ack", "mode": "..."}` |
 | `{"type": "get_status"}` | Request current server status | `{"type": "status", ...}` |
+| `{"type": "get_calibration"}` | Calibration phase + per-AU output variance (last 3s) | `{"type": "calibration", ...}` |
 
 ---
 
@@ -192,7 +194,7 @@ Pushed at ~90fps regardless of whether the client sends frames.
 Input sources (90fps polling loop):
   VRCFT client         →  14 eye + 13 face features   (WebSocket frames from client)
   MicrophoneProcessor  →  6 prosody features           (background thread, 16kHz audio)
-  HeadMotionTracker    →  11 head motion features      (background thread, OpenXR poll)
+  HeadMotionTracker    →  11 head motion features      (background thread, OpenVR poll)
   Emotion context      →  3 features                   (optional SpeechBrain SER)
   Delta features       →  5 features                   (computed per-frame)
                           ─────────────────────────────
@@ -207,6 +209,33 @@ Input sources (90fps polling loop):
 The GRU learns *residuals* on top of the rule base, not the full mapping. This means rules-only mode is immediately usable, and the ML model improves on top incrementally.
 
 Head tracking calibrates on the first 2.5 seconds of runtime, treating the average pose as neutral. All subsequent values are offsets from that baseline.
+
+---
+
+## Data Collection
+
+Three recording paths are available depending on your setup:
+
+**Live VRCFT recorder** — captures eye/face data from the C# module while you play normally:
+```bash
+python data/record_session.py --subject alice
+# Options: --no_mic  --no_head  --val  --port 7721
+```
+Runs as a drop-in replacement for the inference server on port 7720. Merges microphone prosody and head motion into full 52-feature frames. Sends dummy zero brow responses so the C# module stays connected.
+
+**Raw Quest recorder** — reads face expression weights directly from Quest hardware via OpenXR, bypassing VRCFT's remapping entirely:
+```bash
+python data/record_quest_raw.py --subject alice
+# Requires: Meta Quest Link running, Meta set as active OpenXR runtime
+```
+Quest Pro sessions include labeled brow ground truth (`has_labels=True`). Quest 3 sessions are unlabeled — rule pseudo-labels are applied at training time.
+
+**Offline converter** — converts already-captured recordings to BrowSync `.jsonl` format:
+```bash
+python data/convert_raw.py raw_recording.jsonl --subject alice
+python data/convert_raw.py path/to/dir/ --subject alice    # batch
+```
+Accepts WebSocket frame log `.jsonl` or feature `.csv` with schema.py column names.
 
 ---
 
@@ -229,7 +258,7 @@ Each line in a session file is a `BrowFrame` JSON object:
 
 Sessions without Quest Pro ground truth omit `targets` and set `has_labels: false`. They are trained with rule-based pseudo-labels at a reduced loss weight (`0.25`).
 
-Training config: 60 epochs, batch size 64, LR 3e-4, early stop patience 15. Loss = MSE + temporal smoothness penalty + asymmetric output weights (brow raises weighted 1.3× vs lowers).
+Training config: 60 epochs, batch size 256, LR 3e-4, early stop patience 15. Loss = MSE + temporal smoothness penalty + asymmetric output weights (brow raises weighted 1.3× vs lowers). Rule estimates are pre-cached at dataset construction time so they are not recomputed per batch. `torch.compile` is enabled automatically on platforms where MSVC is available.
 
 ---
 
@@ -248,9 +277,9 @@ The companion `models/browsync.onnx.data` file holds the weights — both files 
 
 ## Data Donation
 
-Quest Pro users can opt in via the VRCFT module UI. Donated sessions provide real brow AU ground truth paired with the full input feature vector. They are:
+Quest Pro users can donate sessions to improve the shared model. In the TUI, press `d` during a recording session to upload to HF Hub. Donated sessions provide real brow AU ground truth paired with the full input feature vector. They are:
 
-- Stored locally, never shared externally
+- Stored locally in `data/sessions/donated/` (gitignored) before upload
+- Uploaded to HF Hub via `huggingface_hub` — requires the optional `huggingface_hub` dependency
 - Used to fine-tune future model releases
-- Deletable at any time from the UI
-- Saved to `data/sessions/donated/` (gitignored)
+- Opt-in only; never collected without the explicit `d` keypress
