@@ -18,6 +18,7 @@ Controls
   m         Recalibrate mic baseline
   g         Reset GRU hidden state buffer
   shift+r   Recalibrate all subsystems
+  d         Donate session data to Hugging Face Hub
   Ctrl+L    Toggle Textual developer log panel
 """
 from __future__ import annotations
@@ -45,6 +46,12 @@ _MODE_STYLE: dict[str, str] = {
     "mic_head":   "bold cyan",
     "head_only":  "bold blue",
     "noise_only": "bold red",
+}
+
+_PHASE_STYLE: dict[str, str] = {
+    "settling":  "bold yellow",
+    "locked":    "bold green",
+    "degraded":  "bold red",
 }
 
 # AU pairs: (display label, left key, right key)
@@ -86,18 +93,20 @@ class InferencePanel(Static):
 
     def set_status(self, status: PreviewStatus) -> None:
         self._status = status
-        self.update(self._render())
+        self.update(self._render_text())
 
-    def _render(self) -> str:
+    def _render_text(self) -> str:
         s = self._status
         if s is None:
             return "\n  [dim]Waiting for inference engine…[/]"
 
         # ── header ──────────────────────────────────────────────────────
-        mode_style = _MODE_STYLE.get(s.mode, "bold white")
-        model_txt  = "[green]loaded[/]" if s.model_loaded else "[dim]no model[/]"
+        mode_style  = _MODE_STYLE.get(s.mode, "bold white")
+        phase_style = _PHASE_STYLE.get(s.calib_phase, "bold white")
+        model_txt   = "[green]loaded[/]" if s.model_loaded else "[dim]no model[/]"
         header = (
             f"\n  Mode: [{mode_style}]{s.mode}[/]"
+            f"   Calibration: [{phase_style}]{s.calib_phase}[/]"
             f"   FPS: [cyan]{s.frames_per_sec:.1f}[/]"
             f"   Model: {model_txt}"
         )
@@ -165,6 +174,7 @@ class BrowSyncApp(App):
         Binding("m",       "recalibrate_mic",   "Recal Mic"),
         Binding("g",       "recalibrate_gru",   "Reset GRU"),
         Binding("shift+r", "recalibrate_all",   "Recal All"),
+        Binding("d",       "donate",            "Donate Data"),
     ]
 
     TITLE = "BrowSync"
@@ -174,10 +184,12 @@ class BrowSyncApp(App):
         self,
         server_run_coro,
         on_recalibrate: Callable[[str], None],
+        on_donate: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__()
         self._server_coro    = server_run_coro
         self._on_recalibrate = on_recalibrate
+        self._on_donate      = on_donate
         self._panel: Optional[InferencePanel] = None
 
     def compose(self) -> ComposeResult:
@@ -194,7 +206,7 @@ class BrowSyncApp(App):
             exit_on_error=False,
         )
 
-    def on_worker_failed(self, event: Worker.Failed) -> None:
+    def on_worker_failed(self, event) -> None:
         self.notify(
             str(event.error),
             title="Server error — check browsync.log",
@@ -221,6 +233,24 @@ class BrowSyncApp(App):
     def action_recalibrate_all(self) -> None:
         self._on_recalibrate("all")
         self.notify("All subsystems recalibrating.", title="Recalibrate All")
+
+    def action_donate(self) -> None:
+        if self._on_donate is None:
+            self.notify(
+                "Donation not configured — set hf_repo_id in config.json.",
+                severity="warning", title="Donate",
+            )
+            return
+        self.notify("Uploading session data to Hugging Face Hub…", title="Donate")
+
+        def _run():
+            msg = self._on_donate()
+            self.call_from_thread(
+                self.notify, msg or "Upload complete.", title="Donation",
+            )
+
+        import threading
+        threading.Thread(target=_run, daemon=True).start()
 
 
 # ---------------------------------------------------------------------------

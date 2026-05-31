@@ -8,14 +8,21 @@ without smoothing looks twitchy and unnatural.
 Each brow AU has:
   - attack_hz:  how fast it rises   (brows raise quickly)
   - decay_hz:   how fast it falls   (brows lower slowly)
-  - stiffness:  spring strength     (higher = snappier)
+  - stiffness:  spring constant     (higher = snappier)
   - damping:    oscillation damping (critically damped by default)
+
+Parameters are overridable at runtime via config.json ("smoother" key).
 """
 
+import json
+import logging
 import numpy as np
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List
 from data.schema import NUM_BROW_OUTPUTS, BROW_OUTPUTS, OUTPUT_INDEX
+
+log = logging.getLogger("browsync.smoother")
 
 
 @dataclass
@@ -40,14 +47,40 @@ DEFAULT_PARAMS: dict[str, AUSmootherParams] = {
 }
 
 
+def load_config_params(config_path: Path = Path("config.json")) -> dict[str, AUSmootherParams]:
+    """Load spring-damper params from config.json if present; fall back to defaults."""
+    if not config_path.exists():
+        return dict(DEFAULT_PARAMS)
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        smoother_cfg = cfg.get("smoother", {})
+        params = dict(DEFAULT_PARAMS)
+        for au_name, vals in smoother_cfg.items():
+            if not isinstance(vals, dict) or au_name not in DEFAULT_PARAMS:
+                continue
+            base = DEFAULT_PARAMS[au_name]
+            params[au_name] = AUSmootherParams(
+                attack_hz=float(vals.get("attack_hz", base.attack_hz)),
+                decay_hz=float(vals.get("decay_hz", base.decay_hz)),
+                stiffness=float(vals.get("stiffness", base.stiffness)),
+                damping=float(vals.get("damping", base.damping)),
+            )
+        log.info(f"[Smoother] Loaded spring-damper params from {config_path}")
+        return params
+    except Exception as e:
+        log.warning(f"[Smoother] Config load failed: {e}. Using defaults.")
+        return dict(DEFAULT_PARAMS)
+
+
 class BrowSmoother:
     """
     Per-AU second-order spring-damper smoother.
     Maintains velocity state between frames for physically plausible motion.
     """
 
-    def __init__(self, params: dict[str, AUSmootherParams] = None):
-        self.params = params or DEFAULT_PARAMS
+    def __init__(self, params: dict[str, AUSmootherParams] = None, config_path: Path = Path("config.json")):
+        self.params = params if params is not None else load_config_params(config_path)
         self._positions = np.zeros(NUM_BROW_OUTPUTS, dtype=np.float32)
         self._velocities = np.zeros(NUM_BROW_OUTPUTS, dtype=np.float32)
 

@@ -17,13 +17,16 @@ WebSocket protocol unchanged — see previous server.py for full docs.
 New control messages:
   { "type": "recalibrate_head" }   — restart head motion calibration
   { "type": "get_status" }         — returns current status JSON
+  { "type": "get_calibration" }    — returns calibration phase + per-AU variance
 
 Port: 7720
 """
 
+import atexit
 import asyncio
 import json
 import logging
+import os
 import time
 import threading
 import uuid
@@ -43,6 +46,7 @@ from inference.smoother import BrowSmoother
 from inference.head_motion import HeadMotionTracker
 from inference.microphone import MicrophoneProcessor, MicrophoneProcessorWithSER
 from inference.preview import PreviewStatus
+from models.gru_model import BrowSyncGRU, BrowSyncInference, load_from_onnx_metadata
 
 
 class _NullPreview:
@@ -61,7 +65,7 @@ def _make_mic_processor() -> MicrophoneProcessor:
     except ImportError:
         log.info("SpeechBrain not installed — using basic prosody mic processor.")
         return MicrophoneProcessor()
-from models.gru_model import BrowSyncGRU, BrowSyncInference, load_from_onnx_metadata
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,8 +78,23 @@ DEFAULT_PORT = 7720
 DONATION_DIR = Path("data/sessions/donated")
 DONATION_DIR.mkdir(parents=True, exist_ok=True)
 
+LOG_DIR = Path("logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
 # How long a VRCFT frame is considered "fresh" before we treat eye/face as absent
 VRCFT_STALE_THRESHOLD = 0.5   # seconds
+
+# Hysteresis: source must be absent for this long before mode degrades
+HYSTERESIS_SECS = 0.300   # 300ms
+
+# Crossfade duration on mode transition (blend pre-smoother targets)
+CROSSFADE_SECS = 0.150    # 150ms
+
+# GRU residual median filter window (frames)
+MEDIAN_WINDOW = 5
+
+# Rolling window for per-AU variance in get_calibration response
+AU_VARIANCE_WINDOW = 270  # ~3s at 90fps
 
 
 # ---------------------------------------------------------------------------
@@ -93,8 +112,7 @@ def assemble_inputs(
 ) -> np.ndarray:
     """
     Merge all data sources into a single (NUM_INPUTS,) feature vector.
-    VRCFT provides eye/face; prosody comes from mic; head from SteamVR.
-    Each source fills only its own feature slots — no conflicts.
+    VRCFT provides eye/face; prosody comes from mic; head from OpenVR (via Python).
     """
     vec = np.zeros(NUM_INPUTS, dtype=np.float32)
 
@@ -110,7 +128,7 @@ def assemble_inputs(
         if idx is not None:
             vec[idx] = float(val)
 
-    # Head motion features
+    # Head motion features (from Python OpenVR tracker)
     for i, name in enumerate(HEAD_MOTION_FEATURES):
         idx = INPUT_INDEX.get(name)
         if idx is not None:
@@ -187,7 +205,7 @@ class InferenceEngine:
         onnx_path: Optional[Path],
         head_tracker: HeadMotionTracker,
         mic: MicrophoneProcessor,
-        preview: PreviewWindow,
+        preview,
     ):
         self.head_tracker = head_tracker
         self.mic          = mic
@@ -222,6 +240,122 @@ class InferenceEngine:
         self._frame_count: int = 0
         self._fps_window: deque = deque()
 
+        # --- Hysteresis: track when each source went absent ---
+        self._absent_since: dict[str, Optional[float]] = {
+            "eye_face": None,
+            "mic":      None,
+            "head":     None,
+        }
+
+        # --- Mode crossfade state (inference-thread-local) ---
+        self._current_mode: str = "noise_only"
+        self._crossfade_start: Optional[float] = None
+        self._crossfade_from: Optional[np.ndarray] = None
+
+        # --- GRU residual median filter ---
+        self._gru_residual_buf: deque = deque(maxlen=MEDIAN_WINDOW)
+
+        # --- Per-AU output history for variance tracking ---
+        self._au_output_history: deque = deque(maxlen=AU_VARIANCE_WINDOW)
+
+        # --- Source change tracking for event logging ---
+        self._last_eye_face_active: bool = False
+        self._last_mic_active: bool      = False
+        self._last_head_active: bool     = False
+
+        # --- Session event log (crash-safe: append + flush per event) ---
+        self._session_log = self._open_session_log()
+        atexit.register(self._atexit_close_log)
+
+    # -- Session event logging -----------------------------------------------
+
+    def _open_session_log(self):
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        path = LOG_DIR / f"session_{ts}.jsonl"
+        try:
+            f = open(path, "a", encoding="utf-8")
+            self._write_log_record(f, "session_start", {})
+            log.info(f"Session log: {path}")
+            return f
+        except Exception as e:
+            log.warning(f"Could not open session log: {e}")
+            return None
+
+    def _write_log_record(self, f, event: str, payload: dict):
+        try:
+            record = {"ts": time.time(), "event": event, **payload}
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+        except Exception:
+            pass
+
+    def _log_event(self, event: str, payload: dict):
+        if self._session_log is not None:
+            self._write_log_record(self._session_log, event, payload)
+
+    def _close_session_log(self):
+        if self._session_log is not None:
+            self._log_event("session_end", {})
+            try:
+                self._session_log.close()
+            except Exception:
+                pass
+            self._session_log = None
+
+    def _atexit_close_log(self):
+        """Called on process exit (clean or crash) to flush the log."""
+        if self._session_log is not None:
+            try:
+                self._log_event("process_exit", {})
+                self._session_log.flush()
+                self._session_log.close()
+            except Exception:
+                pass
+
+    # -- Hysteresis ----------------------------------------------------------
+
+    def _effective_active(self, key: str, actual: bool, now: float) -> bool:
+        """Return True if source is active, with a 300ms hysteresis on loss."""
+        if actual:
+            self._absent_since[key] = None
+            return True
+        if self._absent_since[key] is None:
+            self._absent_since[key] = now
+        return (now - self._absent_since[key]) < HYSTERESIS_SECS
+
+    # -- Calibration state ---------------------------------------------------
+
+    def _calibration_phase(self) -> str:
+        """Overall calibration phase: settling | locked | degraded."""
+        if self.head_tracker.settling or self.mic.settling:
+            return "settling"
+        if self.head_tracker.calibrated and self.mic.is_available:
+            return "locked"
+        return "degraded"
+
+    def get_calibration_status(self) -> dict:
+        """Return calibration state and per-AU output variance for get_calibration WS handler."""
+        phase = self._calibration_phase()
+        if len(self._au_output_history) >= 10:
+            arr = np.array(list(self._au_output_history))
+            au_variance = {
+                name: round(float(np.var(arr[:, i])), 6)
+                for i, name in enumerate(BROW_OUTPUTS)
+            }
+        else:
+            au_variance = {name: 0.0 for name in BROW_OUTPUTS}
+        return {
+            "phase":           phase,
+            "head_calibrated": self.head_tracker.calibrated,
+            "head_settling":   self.head_tracker.settling,
+            "head_ready_in_ms": self.head_tracker.ready_in_ms,
+            "mic_settling":    self.mic.settling,
+            "mic_ready_in_ms": self.mic.ready_in_ms,
+            "au_variance":     au_variance,
+        }
+
+    # -- Model loading -------------------------------------------------------
+
     def _load_model(self, onnx_path: Optional[Path]):
         if not onnx_path or not Path(onnx_path).exists():
             log.warning("No ONNX model — rules/fallback only.")
@@ -232,31 +366,39 @@ class InferenceEngine:
             ort_sess = ort.InferenceSession(
                 str(onnx_path), providers=["CPUExecutionProvider"]
             )
-            engine = self
 
             class _OrtInf(BrowSyncInference):
                 def __init__(self_i):
-                    self_i.norm_stats = norm_stats
+                    self_i.norm_stats     = norm_stats
                     self_i.residual_scale = 0.4
-                    self_i._ort = ort_sess
-                    self_i._buffer = np.zeros(
+                    self_i._ort           = ort_sess
+                    self_i._buffer        = np.zeros(
                         (SEQUENCE_LENGTH, NUM_INPUTS), dtype=np.float32
                     )
+                    self_i._last_residual = np.zeros(len(BROW_OUTPUTS), dtype=np.float32)
+
                 def push_frame(self_i, raw_inputs, rule_est):
                     normed = self_i.norm_stats.normalise(raw_inputs)
                     self_i._buffer[:-1] = self_i._buffer[1:]
-                    self_i._buffer[-1] = normed
+                    self_i._buffer[-1]  = normed
                     seq = self_i._buffer[np.newaxis]
                     res = self_i._ort.run(None, {"input_sequence": seq})[0].squeeze(0)
-                    return np.clip(rule_est + res * self_i.residual_scale, 0.0, 1.0).astype(np.float32)
+                    self_i._last_residual = res  # store for external median filtering
+                    return np.clip(
+                        rule_est + res * self_i.residual_scale, 0.0, 1.0
+                    ).astype(np.float32)
+
                 def reset_buffer(self_i):
-                    self_i._buffer[:] = 0.0
+                    self_i._buffer[:]        = 0.0
+                    self_i._last_residual[:] = 0.0
 
             self._inference = _OrtInf()
-            self.has_model = True
+            self.has_model  = True
             log.info(f"Model loaded from {onnx_path}")
         except Exception as e:
             log.error(f"Failed to load ONNX model: {e}")
+
+    # -- Subscriber management -----------------------------------------------
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -280,6 +422,7 @@ class InferenceEngine:
     def reset_buffer(self):
         if self._inference:
             self._inference.reset_buffer()
+        self._gru_residual_buf.clear()
 
     def recalibrate(self, target: str) -> dict:
         """
@@ -296,15 +439,17 @@ class InferenceEngine:
         do_gru  = target in ("gru",  "all")
 
         if not any_avail and target == "all":
-            # No sources online — subsystems will self-calibrate when they reconnect
             return {"target": target, "status": "deferred", "ready_in_ms": None}
 
         if do_head:
             self.head_tracker.recalibrate()
+            self._log_event("calibration_start", {"target": "head"})
         if do_mic:
             self.mic.recalibrate()
+            self._log_event("calibration_start", {"target": "mic"})
         if do_gru:
             self.reset_buffer()
+            self._log_event("calibration_start", {"target": "gru"})
 
         if target == "gru":
             return {"target": "gru", "status": "ready", "ready_in_ms": 0}
@@ -313,8 +458,9 @@ class InferenceEngine:
         if target == "mic":
             return {"target": "mic", "status": "settling",
                     "ready_in_ms": self.mic.ready_in_ms or 10000}
-        # all
         return {"target": "all", "status": "settling", "ready_in_ms": 10000}
+
+    # -- Engine lifecycle ----------------------------------------------------
 
     def start(self):
         self._stop.clear()
@@ -327,6 +473,7 @@ class InferenceEngine:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3.0)
+        self._close_session_log()
 
     # -- Inference loop (background thread) ----------------------------------
 
@@ -334,11 +481,11 @@ class InferenceEngine:
         last_t = time.monotonic()
 
         while not self._stop.is_set():
-            now   = time.monotonic()
-            dt    = now - last_t
+            now    = time.monotonic()
+            dt     = now - last_t
             last_t = now
 
-            outputs, mode = self._step(dt)
+            outputs, mode = self._step(dt, now)
 
             with self._lock:
                 self._latest_outputs = outputs
@@ -350,9 +497,7 @@ class InferenceEngine:
                 with self._sub_lock:
                     for q in list(self._subscribers):
                         try:
-                            self._loop.call_soon_threadsafe(
-                                q.put_nowait, msg
-                            )
+                            self._loop.call_soon_threadsafe(q.put_nowait, msg)
                         except Exception:
                             pass
 
@@ -361,64 +506,115 @@ class InferenceEngine:
 
             # Frame budget sleep
             elapsed = time.monotonic() - now
-            sleep = self.TARGET_DT - elapsed
+            sleep   = self.TARGET_DT - elapsed
             if sleep > 0:
                 time.sleep(sleep)
 
-    def _step(self, dt: float) -> tuple[np.ndarray, str]:
-        # Gather sources
-        head_frame  = self.head_tracker.latest
-        head_active = self.head_tracker.is_available   # true even during settling (raw frames)
-        head_array  = head_frame.to_array()
+    def _step(self, dt: float, now: float) -> tuple[np.ndarray, str]:
+        # Gather raw source states
+        head_frame   = self.head_tracker.latest
+        head_actual  = self.head_tracker.is_available
+        head_array   = head_frame.to_array()
 
-        prosody     = self.mic.latest
-        mic_active  = self.mic.is_available and not self.mic.settling
+        prosody      = self.mic.latest
+        mic_actual   = self.mic.is_available and not self.mic.settling
 
         with self._vrcft_lock:
             vrcft_inputs = dict(self._vrcft_inputs)
-            vrcft_fresh  = (time.monotonic() - self._vrcft_ts) < VRCFT_STALE_THRESHOLD
+            vrcft_fresh  = (now - self._vrcft_ts) < VRCFT_STALE_THRESHOLD
 
-        eye_face_active = vrcft_fresh and bool(vrcft_inputs)
+        eye_face_actual = vrcft_fresh and bool(vrcft_inputs)
 
-        # Requested mode comes from latest connected client; default ml
-        requested = "ml"
+        # Apply hysteresis: source stays "active" for HYSTERESIS_SECS after it drops
+        eye_face_active = self._effective_active("eye_face", eye_face_actual, now)
+        mic_active      = self._effective_active("mic",      mic_actual,      now)
+        head_active     = self._effective_active("head",     head_actual,     now)
+
+        # Log source changes
+        if eye_face_active != self._last_eye_face_active:
+            self._log_event("source_change", {"source": "eye_face", "active": eye_face_active})
+            self._last_eye_face_active = eye_face_active
+        if mic_active != self._last_mic_active:
+            self._log_event("source_change", {"source": "mic", "active": mic_active})
+            self._last_mic_active = mic_active
+        if head_actual != self._last_head_active:
+            self._log_event("source_change", {"source": "head", "active": head_actual})
+            self._last_head_active = head_actual
 
         mode = determine_mode(
-            self.has_model, eye_face_active, mic_active, head_active, requested
+            self.has_model, eye_face_active, mic_actual, head_active, "ml"
         )
+
+        # Detect mode change → start crossfade and log
+        if mode != self._current_mode:
+            self._log_event("mode_switch", {"from": self._current_mode, "to": mode})
+            # Capture current smoothed positions as the crossfade start point
+            self._crossfade_from  = self._smoother._positions.copy()
+            self._crossfade_start = now
+            self._current_mode    = mode
+
+        # --- Compute raw pre-smoother targets ---
 
         if mode == "noise_only":
-            # Pure procedural noise — at least brows aren't frozen
-            dummy = BrowFrame(timestamp_ms=0, inputs=np.zeros(NUM_INPUTS, dtype=np.float32))
-            out = self._rule_est.estimate(dummy, dt_seconds=dt)
-            return self._smoother.smooth(out, dt), mode
+            dummy   = BrowFrame(timestamp_ms=0, inputs=np.zeros(NUM_INPUTS, dtype=np.float32))
+            raw_out = self._rule_est.estimate(dummy, dt_seconds=dt)
 
-        # Assemble inputs from all available sources
-        prosody_dict = prosody.to_feature_dict() if mic_active else {}
-        inputs = assemble_inputs(
-            vrcft_inputs if eye_face_active else {},
-            prosody_dict,
-            head_array,
-        )
+        else:
+            prosody_dict = prosody.to_feature_dict() if mic_actual else {}
+            inputs = assemble_inputs(
+                vrcft_inputs if eye_face_actual else {},
+                prosody_dict,
+                head_array,
+            )
 
-        frame = BrowFrame(timestamp_ms=time.time() * 1000, inputs=inputs)
-        rule_out = self._rule_est.estimate(frame, dt_seconds=dt)
+            frame    = BrowFrame(timestamp_ms=time.time() * 1000, inputs=inputs)
+            rule_out = self._rule_est.estimate(frame, dt_seconds=dt)
 
-        # Apply head motion additive rules if head is active
-        if head_active:
-            rule_out = apply_head_motion_rules(inputs, rule_out)
+            if head_actual:
+                rule_out = apply_head_motion_rules(inputs, rule_out)
 
-        if mode == "mic_head":
-            # No face/eye — scale down raises, emphasise mic-driven motion
-            # Prosody still drives pitch/energy → brow raise via rule base
-            rule_out *= 0.7   # slightly conservative without eye confirmation
-            return self._smoother.smooth(rule_out, dt), mode
+            if mode == "mic_head":
+                rule_out *= 0.7
+                raw_out   = rule_out
 
-        if mode == "ml" and self._inference is not None:
-            combined = self._inference.push_frame(inputs, rule_out)
-            return self._smoother.smooth(combined, dt), mode
+            elif mode == "ml" and self._inference is not None:
+                # Run GRU; the residual is stored in _inference._last_residual
+                self._inference.push_frame(inputs, rule_out)
+                raw_res = self._inference._last_residual.copy()
 
-        return self._smoother.smooth(rule_out, dt), "rules_only"
+                # Median filter over rolling window to suppress single-frame spikes
+                self._gru_residual_buf.append(raw_res)
+                if len(self._gru_residual_buf) >= 3:
+                    filtered_res = np.median(
+                        np.array(list(self._gru_residual_buf)), axis=0
+                    ).astype(np.float32)
+                else:
+                    filtered_res = raw_res
+
+                raw_out = np.clip(
+                    rule_out + filtered_res * self._inference.residual_scale,
+                    0.0, 1.0,
+                ).astype(np.float32)
+
+            else:
+                raw_out = rule_out
+
+        # --- Apply crossfade (blend pre-smoother targets at mode transitions) ---
+
+        if self._crossfade_start is not None and self._crossfade_from is not None:
+            elapsed = now - self._crossfade_start
+            if elapsed < CROSSFADE_SECS:
+                alpha   = elapsed / CROSSFADE_SECS
+                raw_out = (alpha * raw_out + (1.0 - alpha) * self._crossfade_from).astype(np.float32)
+            else:
+                self._crossfade_start = None
+                self._crossfade_from  = None
+
+        # --- Smooth and record ---
+        smoothed = self._smoother.smooth(raw_out, dt)
+        self._au_output_history.append(smoothed.copy())
+
+        return smoothed, mode
 
     def _build_message(self, outputs: np.ndarray, mode: str) -> str:
         return json.dumps({
@@ -430,7 +626,7 @@ class InferenceEngine:
             },
             "mode": mode,
             "head_tracking": self.head_tracker.is_available,
-            "mic_active": self.mic.is_available,
+            "mic_active":    self.mic.is_available,
         })
 
     def _update_preview(self, outputs: np.ndarray, mode: str):
@@ -441,7 +637,7 @@ class InferenceEngine:
 
         status = PreviewStatus(
             mode=mode,
-            eye_face_active=(time.monotonic() - self._vrcft_ts) < VRCFT_STALE_THRESHOLD,
+            eye_face_active=(now - self._vrcft_ts) < VRCFT_STALE_THRESHOLD,
             mic_active=self.mic.is_available and not self.mic.settling,
             head_active=self.head_tracker.is_available and self.head_tracker.calibrated,
             calibrating=self.head_tracker.settling,
@@ -451,6 +647,7 @@ class InferenceEngine:
             frames_per_sec=len(self._fps_window) / 2.0,
             outputs={name: float(outputs[i]) for i, name in enumerate(BROW_OUTPUTS)},
             model_loaded=self.has_model,
+            calib_phase=self._calibration_phase(),
         )
         self.preview.update(status)
 
@@ -480,16 +677,64 @@ class BrowSyncServer:
         log.info("Head motion tracker started.")
         log.info("Microphone processor started.")
 
+        # Load donation config
+        self._hf_repo_id: str = ""
+        try:
+            with open("config.json", encoding="utf-8") as f:
+                cfg = json.load(f)
+            self._hf_repo_id = cfg.get("donation", {}).get("hf_repo_id", "")
+        except Exception:
+            pass
+
     def recalibrate_head(self) -> None:
         self._engine.recalibrate("head")
 
     def recalibrate(self, target: str) -> None:
         self._engine.recalibrate(target)
 
+    def donate_to_hub(self) -> str:
+        """
+        Upload all local donation files to the configured Hugging Face dataset repo.
+        Requires HF_TOKEN environment variable and hf_repo_id in config.json.
+        Returns a status message string.
+        """
+        if not self._hf_repo_id:
+            return "No hf_repo_id configured in config.json."
+
+        token = os.environ.get("HF_TOKEN")
+        if not token:
+            return "HF_TOKEN environment variable not set."
+
+        try:
+            from huggingface_hub import HfApi
+        except ImportError:
+            return "huggingface_hub package not installed. Run: pip install huggingface_hub"
+
+        files = list(DONATION_DIR.glob("*.jsonl"))
+        if not files:
+            return "No donation files to upload."
+
+        api = HfApi(token=token)
+        uploaded = 0
+        for f in files:
+            try:
+                api.upload_file(
+                    path_or_fileobj=str(f),
+                    path_in_repo=f"sessions/{f.name}",
+                    repo_id=self._hf_repo_id,
+                    repo_type="dataset",
+                )
+                uploaded += 1
+                log.info(f"[Donation] Uploaded {f.name}")
+            except Exception as e:
+                log.warning(f"[Donation] Failed to upload {f.name}: {e}")
+
+        return f"Uploaded {uploaded}/{len(files)} session files to {self._hf_repo_id}."
+
     async def handle_client(self, ws):
         log.info(f"Client connected: {ws.remote_address}")
         session = ClientSession()
-        sub_q = self._engine.subscribe()
+        sub_q   = self._engine.subscribe()
 
         # Send initial reset
         self._engine.reset_buffer()
@@ -540,7 +785,7 @@ class BrowSyncServer:
 
                     elif t == "recalibrate":
                         target = msg.get("target", "all")
-                        ack = self._engine.recalibrate(target)
+                        ack    = self._engine.recalibrate(target)
                         await ws.send(json.dumps({"type": "recalibrate_ack", **ack}))
 
                     elif t == "set_mode":
@@ -550,18 +795,21 @@ class BrowSyncServer:
                     elif t == "get_status":
                         _, mode = self._engine.latest
                         await ws.send(json.dumps({
-                            "type": "status",
-                            "mode": mode,
+                            "type":          "status",
+                            "mode":          mode,
                             "head_tracking": self._head.is_available,
-                            "mic_active": self._mic.is_available,
-                            "model_loaded": self._engine.has_model,
+                            "mic_active":    self._mic.is_available,
+                            "model_loaded":  self._engine.has_model,
                         }))
+
+                    elif t == "get_calibration":
+                        calib = self._engine.get_calibration_status()
+                        await ws.send(json.dumps({"type": "calibration", **calib}))
 
                     elif t in ("frame", "labelled_frame"):
                         inputs = msg.get("inputs", {})
                         self._engine.update_vrcft(inputs)
 
-                        # Donation handling
                         if t == "labelled_frame":
                             await self._handle_donation(msg, session, inputs)
 
@@ -582,16 +830,16 @@ class BrowSyncServer:
             session.donation_session_id = sid
             session.donation_file = open(DONATION_DIR / f"{sid}.jsonl", "w")
 
-        head_array = self._head.latest.to_array()
-        prosody    = self._mic.latest.to_feature_dict()
-        full_inputs = assemble_inputs(inputs, prosody, head_array)
+        head_array   = self._head.latest.to_array()
+        prosody      = self._mic.latest.to_feature_dict()
+        full_inputs  = assemble_inputs(inputs, prosody, head_array)
 
         record = {
-            "timestamp_ms": msg.get("ts"),
-            "inputs": full_inputs.tolist(),
-            "targets": [gt.get(name, 0.0) for name in BROW_OUTPUTS],
-            "has_labels": True,
-            "session_id": session.donation_session_id,
+            "timestamp_ms":   msg.get("ts"),
+            "inputs":         full_inputs.tolist(),
+            "targets":        [gt.get(name, 0.0) for name in BROW_OUTPUTS],
+            "has_labels":     True,
+            "session_id":     session.donation_session_id,
             "consent_version": consent,
         }
         if session.donation_file:
@@ -632,7 +880,6 @@ def main():
     args = parser.parse_args()
 
     if args.no_tui:
-        # Headless mode — plain asyncio loop, logs stay on stdout
         server = BrowSyncServer(onnx_path=args.model, port=args.port)
         try:
             asyncio.run(server.run())
@@ -641,8 +888,6 @@ def main():
         finally:
             server.shutdown()
     else:
-        # TUI mode — Textual is the main loop; server runs as an asyncio worker inside it.
-        # Server errors are shown as TUI notifications; all logs also go to browsync.log.
         from TUI.tui import BrowSyncApp, _TUIBridge
         from textual.logging import TextualHandler
 
@@ -655,11 +900,12 @@ def main():
         logging.root.addHandler(TextualHandler())
         logging.root.addHandler(file_handler)
 
-        bridge = _TUIBridge()
-        server = BrowSyncServer(onnx_path=args.model, port=args.port, preview=bridge)
-        app    = BrowSyncApp(
+        bridge  = _TUIBridge()
+        server  = BrowSyncServer(onnx_path=args.model, port=args.port, preview=bridge)
+        app     = BrowSyncApp(
             server_run_coro=server.run(),
             on_recalibrate=server.recalibrate,
+            on_donate=server.donate_to_hub,
         )
         bridge.set_app(app)
         try:

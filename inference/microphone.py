@@ -10,7 +10,10 @@ injected into every input frame regardless of whether VRCFT is
 sending face/eye data — this is what makes the mic-only fallback work.
 
 
+
+
 Also the obligatory VRC Logo ASCII art, because why not.
+
 
    ███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████    
   ███                                                                                                                    ███  
@@ -46,9 +49,9 @@ import threading
 import time
 import logging
 import queue
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections import deque
-from typing import Optional
+from typing import Optional, Any
 
 import numpy as np
 
@@ -125,6 +128,19 @@ class MicrophoneProcessor:
         self._settling: bool = False
         self._settling_start: float = 0.0
 
+        # Per-session prosody baseline (Welford's online mean/variance)
+        # Updated during voiced frames; used to normalize pitch/energy relative
+        # to this user's voice rather than absolute Hz/dB values.
+        self._sess_pitch_n: int = 0
+        self._sess_pitch_mean: float = 0.0
+        self._sess_pitch_M2: float = 0.0
+        self._sess_energy_n: int = 0
+        self._sess_energy_mean: float = 0.0
+        self._sess_energy_M2: float = 0.0
+        # Blend weight ramps from 0 → 1 as session stats accumulate
+        _SESSION_BLEND_FRAMES = 300  # ~30s of speech at 10fps prosody updates
+        self._SESSION_BLEND_FRAMES = _SESSION_BLEND_FRAMES
+
     @property
     def latest(self) -> ProsodyFrame:
         with self._lock:
@@ -159,6 +175,13 @@ class MicrophoneProcessor:
         self._energy_history.clear()
         self._onset_times.clear()
         self._prev_energy_norm = 0.0
+        # Reset per-session baseline so it adapts to the new session context
+        self._sess_pitch_n = 0
+        self._sess_pitch_mean = 0.0
+        self._sess_pitch_M2 = 0.0
+        self._sess_energy_n = 0
+        self._sess_energy_mean = 0.0
+        self._sess_energy_M2 = 0.0
         self._settling = True
         self._settling_start = time.monotonic()
         log.info("[Mic] Recalibration requested — settling for ~10s.")
@@ -231,28 +254,69 @@ class MicrophoneProcessor:
         finally:
             self._available = False
 
+    def _welford_update(self, n_attr: str, mean_attr: str, m2_attr: str, x: float):
+        """Welford's online algorithm for computing running mean and variance."""
+        n = getattr(self, n_attr) + 1
+        setattr(self, n_attr, n)
+        mean = getattr(self, mean_attr)
+        delta = x - mean
+        mean += delta / n
+        setattr(self, mean_attr, mean)
+        delta2 = x - mean
+        m2 = getattr(self, m2_attr) + delta * delta2
+        setattr(self, m2_attr, m2)
+
+    def _session_normalize(self, n_attr: str, mean_attr: str, m2_attr: str,
+                           abs_norm: float) -> float:
+        """
+        Blend absolute normalization with session-relative normalization.
+        Returns a value in [0, 1] that represents where the current value
+        sits relative to this session's observed distribution.
+        """
+        n = getattr(self, n_attr)
+        if n < 5:
+            return abs_norm  # not enough data yet
+        mean = getattr(self, mean_attr)
+        m2 = getattr(self, m2_attr)
+        std = float(np.sqrt(max(m2 / n, 1e-8)))
+        # Session-relative: centre at mean, ±2σ maps to [0, 1]
+        session_norm = float(np.clip((abs_norm - mean) / (std * 2.0) + 0.5, 0.0, 1.0))
+        # Progressive blend: 0 → session-relative as data accumulates
+        blend = min(1.0, n / self._SESSION_BLEND_FRAMES)
+        return blend * session_norm + (1.0 - blend) * abs_norm
+
     def _analyse(self, audio: np.ndarray) -> ProsodyFrame:
         """Extract prosody features from one analysis window."""
         # -- RMS energy ------------------------------------------------------
         rms = float(np.sqrt(np.mean(audio ** 2)) + 1e-9)
         rms_db = 20 * np.log10(rms)
-        energy_norm = float(np.clip(
+        energy_abs = float(np.clip(
             (rms_db - ENERGY_FLOOR_DB) / (ENERGY_CEIL_DB - ENERGY_FLOOR_DB),
             0.0, 1.0
         ))
 
         # -- Voice activity detection (simple energy threshold) --------------
-        is_speaking = 1.0 if energy_norm > 0.15 else 0.0
+        is_speaking = 1.0 if energy_abs > 0.15 else 0.0
 
         # -- Pitch estimation (autocorrelation) ------------------------------
-        pitch_norm = 0.0
+        pitch_abs = 0.0
         if is_speaking:
             pitch_hz = self._estimate_pitch(audio)
             if pitch_hz is not None:
-                pitch_norm = float(np.clip(
+                pitch_abs = float(np.clip(
                     (pitch_hz - PITCH_FLOOR_HZ) / (PITCH_CEIL_HZ - PITCH_FLOOR_HZ),
                     0.0, 1.0
                 ))
+
+        # -- Update session baseline stats (voiced frames only) --------------
+        if is_speaking and pitch_abs > 0.0:
+            self._welford_update("_sess_pitch_n", "_sess_pitch_mean", "_sess_pitch_M2", pitch_abs)
+        if is_speaking:
+            self._welford_update("_sess_energy_n", "_sess_energy_mean", "_sess_energy_M2", energy_abs)
+
+        # -- Apply per-session normalization (blends in as data accumulates) --
+        pitch_norm  = self._session_normalize("_sess_pitch_n",  "_sess_pitch_mean",  "_sess_pitch_M2",  pitch_abs)
+        energy_norm = self._session_normalize("_sess_energy_n", "_sess_energy_mean", "_sess_energy_M2", energy_abs)
 
         # -- Deltas ----------------------------------------------------------
         self._pitch_history.append(pitch_norm)
@@ -263,10 +327,10 @@ class MicrophoneProcessor:
 
         # -- Speech rate (onset counting) ------------------------------------
         now = time.monotonic()
-        if (energy_norm > self._energy_onset_threshold and
+        if (energy_abs > self._energy_onset_threshold and
                 self._prev_energy_norm <= self._energy_onset_threshold):
             self._onset_times.append(now)
-        self._prev_energy_norm = energy_norm
+        self._prev_energy_norm = energy_abs
 
         # Count onsets in last 3 seconds, normalise to ~0-1 range (max ~6 syl/s)
         recent_onsets = sum(1 for t in self._onset_times if now - t < 3.0)
@@ -499,6 +563,8 @@ class MicrophoneProcessorWithSER(MicrophoneProcessor):
         base_dict["EmotionArousal"]    = float(self._ser_arousal)
         base_dict["EmotionConfidence"] = float(self._ser_confidence)
 
+      # FIXME: later me wont like me. 
+      # Note: cannot assign to attribute _extra fir class "ProsodyFrame". Attribute _extra is unkown
         # Wrap in extended frame
         frame._extra = base_dict
         frame.to_feature_dict = lambda: base_dict   # type: ignore

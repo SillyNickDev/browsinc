@@ -19,7 +19,14 @@ speechbrain>=1.0.0    # emotion recognition for mic layer
 
 # Utilities
 scipy==1.13.1
-pyopenxr>=1.0.3
+openvr>=1.23.701           # SteamVR background-mode pose polling (replaces pyopenxr)
 
 # Terminal UI
 textual>=0.47.0
+
+# Training data donation (optional — only needed for HF Hub upload)
+huggingface_hub>=0.20.0
+
+# Raw Quest face tracking (optional — only needed for record_quest_raw.py)
+# Requires Meta Quest Link running and set as the active OpenXR runtime.
+pyopenxr>=1.0.3

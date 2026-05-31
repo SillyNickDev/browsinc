@@ -1,8 +1,8 @@
 {
   "version": 2,
-  "dgSpecHash": "R8JTC5S/o2o=",
+  "dgSpecHash": "Z/pLiEq/JxA=",
   "success": true,
-  "projectFilePath": "c:\\Users\\NickDoberman\\Projects\\browsync\\BrowSyncModule\\BrowSyncModule\\BrowSyncModule.csproj",
+  "projectFilePath": "C:\\Users\\NickDoberman\\Projects\\browsync\\BrowSyncModule\\BrowSyncModule\\BrowSyncModule.csproj",
   "expectedPackageFiles": [
     "C:\\Users\\NickDoberman\\.nuget\\packages\\microsoft.extensions.dependencyinjection\\10.0.8\\microsoft.extensions.dependencyinjection.10.0.8.nupkg.sha512",
     "C:\\Users\\NickDoberman\\.nuget\\packages\\microsoft.extensions.dependencyinjection.abstractions\\10.0.8\\microsoft.extensions.dependencyinjection.abstractions.10.0.8.nupkg.sha512",

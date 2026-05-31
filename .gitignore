@@ -51,3 +51,9 @@ data/sessions/donated/
 /BrowSyncModule/BrowSyncModule/bin
 /BrowSyncModule/BrowSyncModule/obj
 /BrowSyncModule/BrowSyncModule/bin/Debug/
+
+# User-specific files
+updates.md
+/data/sessions/train/synthetic_*
+/data/sessions/val/synthetic_*
+/BrowSyncModule/BrowSyncModule/bin

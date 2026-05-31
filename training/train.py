@@ -3,9 +3,9 @@ BrowSync — Training pipeline.
 
 Data flow:
   Raw session .jsonl files (each line = one BrowFrame JSON)
-    → BrowSequenceDataset (sliding window, normalisation)
-      → BrowSyncGRU trained with combined MSE + temporal smoothness loss
-        → ONNX export
+    -> BrowSequenceDataset (sliding window, normalisation)
+      -> BrowSyncGRU trained with combined MSE + temporal smoothness loss
+        -> ONNX export
 
 Session files come from two sources:
   1. Quest Pro labelled sessions: has_labels=True, targets = real brow AUs
@@ -17,6 +17,7 @@ with a reduced loss weight for regularisation.
 """
 
 import json
+import os
 import random
 import numpy as np
 import torch
@@ -45,6 +46,10 @@ class BrowSequenceDataset(Dataset):
     Each .jsonl file is one recording session (one line per frame).
     Labelled sessions (Quest Pro) get sample_weight=1.0.
     Unlabelled sessions get sample_weight=unlabelled_weight.
+
+    Rule estimates for each sequence's target frame are precomputed once at
+    construction time and cached — this avoids re-running the rule estimator
+    inside the training loop (which would run batch_size × batches × epochs times).
     """
 
     def __init__(
@@ -52,7 +57,7 @@ class BrowSequenceDataset(Dataset):
         session_paths: List[Path],
         norm_stats: NormStats,
         sequence_length: int = SEQUENCE_LENGTH,
-        stride: int = 3,                    # step between windows (at 90fps, stride=3 → 30fps effective sampling)
+        stride: int = 3,                    # step between windows (at 90fps, stride=3 -> 30fps effective sampling)
         unlabelled_weight: float = 0.25,    # loss weight for rule-estimated targets
         augment: bool = True,
     ):
@@ -62,6 +67,7 @@ class BrowSequenceDataset(Dataset):
 
         self.sequences: List[BrowSequence] = []
         self.sample_weights: List[float] = []
+        self.rule_estimates: List[np.ndarray] = []   # precomputed rule base per sequence
 
         rule_estimator = RuleBasedEstimator()
 
@@ -84,6 +90,8 @@ class BrowSequenceDataset(Dataset):
                 )
                 self.sequences.append(seq)
                 self.sample_weights.append(weight)
+                # Precompute rule estimate for the target frame once, reuse every epoch.
+                self.rule_estimates.append(rule_estimator.estimate(label_frame))
 
     def _load_session(self, path: Path, rule_est: RuleBasedEstimator) -> List[BrowFrame]:
         frames = []
@@ -104,7 +112,7 @@ class BrowSequenceDataset(Dataset):
     def __len__(self) -> int:
         return len(self.sequences)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, float]:
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
         seq = self.sequences[idx]
         weight = self.sample_weights[idx]
 
@@ -115,9 +123,10 @@ class BrowSequenceDataset(Dataset):
         if self.augment:
             normed = self._augment(normed)
 
-        x = torch.tensor(normed, dtype=torch.float32)
-        y = torch.tensor(seq.target, dtype=torch.float32)
-        return x, y, weight
+        x    = torch.tensor(normed,                    dtype=torch.float32)
+        y    = torch.tensor(seq.target,                dtype=torch.float32)
+        rule = torch.tensor(self.rule_estimates[idx],  dtype=torch.float32)
+        return x, y, weight, rule
 
     def _augment(self, x: np.ndarray) -> np.ndarray:
         """
@@ -235,7 +244,7 @@ class TrainConfig:
 
     # Training
     epochs: int = 60
-    batch_size: int = 64
+    batch_size: int = 256      # larger batches reduce Python/DataLoader roundtrip overhead
     learning_rate: float = 3e-4
     weight_decay: float = 1e-4
     lr_patience: int = 8        # ReduceLROnPlateau patience
@@ -249,7 +258,7 @@ class TrainConfig:
 
     # Misc
     seed: int = 42
-    num_workers: int = 2
+    num_workers: int = 0       # 0 = main-process loading; faster on Windows (no spawn overhead)
 
 
 # ---------------------------------------------------------------------------
@@ -286,10 +295,15 @@ def train(config: TrainConfig):
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
 
+    # Use all available CPU cores for PyTorch ops
+    n_threads = os.cpu_count() or 4
+    torch.set_num_threads(n_threads)
+    torch.set_num_interop_threads(max(1, n_threads // 2))
+
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cpu")   # intentionally CPU — model must run in VRChat on CPU
-    print(f"[BrowSync] Training on {device}")
+    print(f"[BrowSync] Training on {device} ({n_threads} threads)")
 
     # Collect session files
     train_paths = list(config.train_session_dir.glob("*.jsonl"))
@@ -305,9 +319,10 @@ def train(config: TrainConfig):
     norm_path = config.output_dir / "norm_stats.json"
     with open(norm_path, "w") as f:
         json.dump(norm_stats.to_dict(), f)
-    print(f"[BrowSync] Norm stats saved → {norm_path}")
+    print(f"[BrowSync] Norm stats saved -> {norm_path}")
 
-    # Datasets
+    # Datasets — rule estimates precomputed here, not inside the training loop
+    print("[BrowSync] Building dataset (precomputing rule estimates)...")
     train_ds = BrowSequenceDataset(
         train_paths, norm_stats, augment=True,
         unlabelled_weight=config.unlabelled_weight
@@ -338,6 +353,20 @@ def train(config: TrainConfig):
     ).to(device)
     print(f"[BrowSync] Model parameters: {model.count_parameters():,}")
 
+    # torch.compile's Inductor backend (the only CPU-capable one) requires MSVC
+    # cl.exe on Windows.  Skip compilation if cl.exe isn't on PATH; the main
+    # speedup on Windows comes from the precomputed rule cache above.
+    import shutil, platform
+    _can_compile = not (platform.system() == "Windows" and shutil.which("cl") is None)
+    if _can_compile:
+        try:
+            model = torch.compile(model, mode="reduce-overhead")
+            print("[BrowSync] torch.compile enabled (reduce-overhead)")
+        except Exception as e:
+            print(f"[BrowSync] torch.compile unavailable ({e}), running eager")
+    else:
+        print("[BrowSync] torch.compile skipped (MSVC cl.exe not found - install Visual Studio Build Tools to enable)")
+
     # Optimiser + scheduler
     optimiser = torch.optim.AdamW(
         model.parameters(),
@@ -352,9 +381,6 @@ def train(config: TrainConfig):
         raise_error_weight=config.raise_error_weight,
     )
 
-    # Rule estimator — used to compute rule base for loss during training
-    rule_est = RuleBasedEstimator()
-
     best_val_loss = float("inf")
     patience_counter = 0
 
@@ -363,24 +389,9 @@ def train(config: TrainConfig):
         model.train()
         train_losses = []
 
-        for x, y, w in train_loader:
+        for x, y, w, rule_tensor in train_loader:
             x, y, w = x.to(device), y.to(device), w.to(device)
-
-            # Compute rule base for this batch
-            # (we use the last frame of each sequence as the rule estimate)
-            # In practice this runs fast since rule_est is pure numpy
-            rule_batch = []
-            for i in range(x.shape[0]):
-                # Denormalise last frame back to raw inputs for rule estimator
-                last_frame_normed = x[i, -1].cpu().numpy()
-                last_raw = last_frame_normed * norm_stats.std + norm_stats.mean
-                dummy_frame = BrowFrame(
-                    timestamp_ms=0, inputs=last_raw, has_labels=False
-                )
-                rule_batch.append(rule_est.estimate(dummy_frame))
-            rule_tensor = torch.tensor(
-                np.stack(rule_batch), dtype=torch.float32, device=device
-            )
+            rule_tensor = rule_tensor.to(device)
 
             optimiser.zero_grad()
             pred = model(x)
@@ -395,15 +406,9 @@ def train(config: TrainConfig):
         val_losses = []
 
         with torch.no_grad():
-            for x, y, w in val_loader:
+            for x, y, w, rule_tensor in val_loader:
                 x, y, w = x.to(device), y.to(device), w.to(device)
-
-                rule_batch = []
-                for i in range(x.shape[0]):
-                    last_raw = x[i, -1].cpu().numpy() * norm_stats.std + norm_stats.mean
-                    dummy = BrowFrame(timestamp_ms=0, inputs=last_raw, has_labels=False)
-                    rule_batch.append(rule_est.estimate(dummy))
-                rule_tensor = torch.tensor(np.stack(rule_batch), dtype=torch.float32).to(device)
+                rule_tensor = rule_tensor.to(device)
 
                 pred = model(x)
                 _, info = criterion(pred, rule_tensor, y, w, config.residual_scale)
@@ -433,7 +438,7 @@ def train(config: TrainConfig):
                 },
                 config.output_dir / "best_model.pt",
             )
-            print(f"[BrowSync]   ✓ New best model saved (val={val_loss:.4f})")
+            print(f"[BrowSync]   OK New best model saved (val={val_loss:.4f})")
         else:
             patience_counter += 1
             if patience_counter >= config.early_stop_patience:
@@ -441,9 +446,18 @@ def train(config: TrainConfig):
                 break
 
     # -- Export best model to ONNX -------------------------------------------
-    checkpoint = torch.load(config.output_dir / "best_model.pt", map_location="cpu")
-    model.load_state_dict(checkpoint["model_state"])
-    export_to_onnx(model, norm_stats, config.onnx_output)
+    checkpoint = torch.load(config.output_dir / "best_model.pt", map_location="cpu", weights_only=False)
+    raw_model = BrowSyncGRU(
+        hidden_size=config.hidden_size,
+        num_layers=config.num_layers,
+        dropout=config.dropout,
+    )
+    state_dict = checkpoint["model_state"]
+    # torch.compile wraps the model; state_dict keys get an '_orig_mod.' prefix.
+    # Strip it so we can load into the plain BrowSyncGRU for ONNX export.
+    state_dict = {k.removeprefix("_orig_mod."): v for k, v in state_dict.items()}
+    raw_model.load_state_dict(state_dict)
+    export_to_onnx(raw_model, norm_stats, config.onnx_output)
     print(f"[BrowSync] Training complete. Best val loss: {best_val_loss:.4f}")
 
 

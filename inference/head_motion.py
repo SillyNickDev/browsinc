@@ -1,19 +1,22 @@
 """
-BrowSync — Head motion input layer (OpenXR).
+BrowSync — Head motion input layer (OpenVR).
 
-Polls HMD pose from the active OpenXR runtime at ~90fps using pyopenxr.
-Works with SteamVR, Oculus, WMR, Pico, and any other OpenXR-compliant runtime.
+Polls HMD pose from SteamVR at ~90fps using pyopenvr's background-app mode.
 
-OpenXR gives us a quaternion + position directly — cleaner than OpenVR's
-3x4 matrix decomposition. We convert quaternion → Euler (pitch/roll/yaw),
-compute velocity and acceleration via rolling differentiation, normalise
-everything to [-1, 1], and produce a HeadMotionFrame ready for inference.
+Why OpenVR instead of OpenXR:
+  SteamVR's OpenXR runtime requires a bound graphics context (D3D11/Vulkan)
+  even for headless pose queries — it won't create a session without one.
+  OpenVR has an explicit VRApplication_Background init mode that skips the
+  graphics context requirement entirely, making it ideal for BrowSync.
+
+The OpenVR 3×4 tracking matrix is converted to a unit quaternion using
+Shepperd's numerically stable method, then passed through the same Euler
+extraction and calibration pipeline that was used for OpenXR.
 
 Calibration: neutral pose is averaged over the first CALIBRATION_SECONDS
 after successful init. All subsequent values are offsets from that neutral.
 
-Install:  pip install pyopenxr
-Docs:     https://github.com/cmbruns/pyopenxr
+Install:  pip install openvr
 """
 
 import math
@@ -121,6 +124,49 @@ def quat_to_euler_deg(x: float, y: float, z: float, w: float) -> tuple[float, fl
 
 def normalise(value: float, range_: float) -> float:
     return max(-1.0, min(1.0, value / range_))
+
+
+def _matrix34_to_quat(m) -> tuple[float, float, float, float]:
+    """
+    Convert an OpenVR HmdMatrix34_t rotation submatrix to a unit quaternion
+    (x, y, z, w) using Shepperd's numerically stable method.
+
+    m is the .m attribute of HmdMatrix34_t, indexed as m[row][col].
+    OpenVR and OpenXR share the same right-handed Y-up coordinate system, so
+    the resulting quaternion is directly compatible with quat_to_euler_deg.
+    """
+    r00, r01, r02 = float(m[0][0]), float(m[0][1]), float(m[0][2])
+    r10, r11, r12 = float(m[1][0]), float(m[1][1]), float(m[1][2])
+    r20, r21, r22 = float(m[2][0]), float(m[2][1]), float(m[2][2])
+
+    trace = r00 + r11 + r22
+
+    if trace > 0.0:
+        s = 0.5 / math.sqrt(trace + 1.0)
+        w = 0.25 / s
+        x = (r21 - r12) * s
+        y = (r02 - r20) * s
+        z = (r10 - r01) * s
+    elif r00 > r11 and r00 > r22:
+        s = 2.0 * math.sqrt(max(1e-10, 1.0 + r00 - r11 - r22))
+        w = (r21 - r12) / s
+        x = 0.25 * s
+        y = (r01 + r10) / s
+        z = (r02 + r20) / s
+    elif r11 > r22:
+        s = 2.0 * math.sqrt(max(1e-10, 1.0 + r11 - r00 - r22))
+        w = (r02 - r20) / s
+        x = (r01 + r10) / s
+        y = 0.25 * s
+        z = (r12 + r21) / s
+    else:
+        s = 2.0 * math.sqrt(max(1e-10, 1.0 + r22 - r00 - r11))
+        w = (r10 - r01) / s
+        x = (r02 + r20) / s
+        y = (r12 + r21) / s
+        z = 0.25 * s
+
+    return x, y, z, w
 
 
 # ---------------------------------------------------------------------------
@@ -270,146 +316,59 @@ class HeadMotionTracker:
 
     def _run(self):
         try:
-            import xr
+            import openvr
         except ImportError:
             log.warning(
-                "[HeadMotion] pyopenxr not installed — head motion disabled. "
-                "Install with:  pip install pyopenxr"
+                "[HeadMotion] openvr not installed — head motion disabled. "
+                "Install with:  pip install openvr"
             )
             return
 
-        # Try to initialise OpenXR
+        # VRApplication_Background: skips the graphics-context requirement
+        # that blocks SteamVR's OpenXR runtime in headless mode.
         try:
-            instance, session, space_local, space_view = self._init_openxr(xr)
-        except Exception as e:
-            log.warning(f"[HeadMotion] OpenXR init failed: {e}. Head motion disabled.")
+            vr = openvr.init(openvr.VRApplication_Background)
+        except openvr.OpenVRError as e:
+            log.warning(
+                f"[HeadMotion] OpenVR init failed: {e}. "
+                "Is SteamVR running? Head motion disabled."
+            )
             return
 
         self._available = True
-        log.info("[HeadMotion] OpenXR connected. Starting HMD pose polling.")
+        log.info("[HeadMotion] OpenVR (background mode) connected. Starting HMD pose polling.")
 
         try:
-            self._poll_loop(xr, instance, session, space_local, space_view)
+            self._poll_loop(vr, openvr)
         finally:
             try:
-                xr.destroy_space(space_view)
-                xr.destroy_space(space_local)
-                xr.destroy_session(session)
-                xr.destroy_instance(instance)
+                openvr.shutdown()
             except Exception:
                 pass
             self._available = False
-            log.info("[HeadMotion] OpenXR disconnected.")
+            log.info("[HeadMotion] OpenVR disconnected.")
 
-    def _init_openxr(self, xr):
-        """
-        Create a minimal headless OpenXR instance for pose reading only.
-        We don't render anything — we just need spatial tracking.
+    def _poll_loop(self, vr, openvr):
+        hmd_idx = openvr.k_unTrackedDeviceIndex_Hmd
 
-        NOTE: SteamVR and most OpenXR runtimes require graphics context validation
-        even for headless pose-only applications. This is a known limitation.
-        If OpenXR fails to initialize, head motion tracking is disabled gracefully.
-        """
-        try:
-            # Create application info with correct API version object
-            app_info = xr.ApplicationInfo(
-                application_name="BrowSync",
-                application_version=1,
-                engine_name="BrowSync",
-                engine_version=1,
-                api_version=xr.Version(1, 0, 0),
-            )
-
-            instance_ci = xr.InstanceCreateInfo(application_info=app_info)
-            instance = xr.create_instance(instance_ci)
-
-            # Get the system (HMD)
-            system_id = xr.get_system(
-                instance,
-                xr.SystemGetInfo(form_factor=xr.FormFactor.HEAD_MOUNTED_DISPLAY)
-            )
-
-            # Create session. Most runtimes require graphics binding validation.
-            # We attempt without binding first, then fail gracefully if needed.
-            session_ci = xr.SessionCreateInfo(system_id=system_id)
-            session = xr.create_session(instance, session_ci)
-
-            # Begin session
-            xr.begin_session(session, xr.SessionBeginInfo(
-                primary_view_configuration_type=xr.ViewConfigurationType.PRIMARY_STEREO
-            ))
-
-            # Reference spaces: LOCAL (room-scale origin) and VIEW (HMD pose)
-            space_local = xr.create_reference_space(
-                session,
-                xr.ReferenceSpaceCreateInfo(
-                    reference_space_type=xr.ReferenceSpaceType.LOCAL,
-                    pose_in_reference_space=xr.Posef(),
-                )
-            )
-            space_view = xr.create_reference_space(
-                session,
-                xr.ReferenceSpaceCreateInfo(
-                    reference_space_type=xr.ReferenceSpaceType.VIEW,
-                    pose_in_reference_space=xr.Posef(),
-                )
-            )
-
-            return instance, session, space_local, space_view
-
-        except Exception as e:
-            # If we can't set up OpenXR, provide a helpful diagnostic message
-            err_str = str(e).lower()
-            if "graphics" in err_str:
-                raise RuntimeError(
-                    f"OpenXR session creation failed (graphics issue): {e}. "
-                    f"This usually means the XR runtime requires a valid graphics context. "
-                    f"Try starting your VR application (e.g., SteamVR Dashboard) before running BrowSync. "
-                    f"Head motion tracking will be disabled."
-                )
-            else:
-                raise RuntimeError(f"OpenXR session creation failed: {e}")
-
-    def _poll_loop(self, xr, instance, session, space_local, space_view):
         while not self._stop.is_set():
             t_start = time.monotonic()
 
             try:
-                # Process OpenXR events (keeps session alive)
-                while True:
-                    try:
-                        event = xr.poll_event(instance)
-                        if isinstance(event, xr.EventDataSessionStateChanged):
-                            if event.state in (
-                                xr.SessionState.READY,
-                                xr.SessionState.SYNCHRONIZED,
-                                xr.SessionState.VISIBLE,
-                                xr.SessionState.FOCUSED,
-                            ):
-                                pass  # session is active, continue polling
-                    except xr.exception.EventUnavailable:
-                        break
-
-                # Query HMD pose: locate VIEW space relative to LOCAL space
-                now_xr = int(time.time_ns())   # OpenXR time in nanoseconds
-                location = xr.locate_space(space_view, space_local, now_xr)
-
-                pos_valid = bool(
-                    location.location_flags &
-                    xr.SpaceLocationFlags.POSITION_VALID_BIT
+                poses = vr.getDeviceToAbsoluteTrackingPose(
+                    openvr.TrackingUniverseStanding,
+                    0.0,
+                    openvr.k_unMaxTrackedDeviceCount,
                 )
-                ori_valid = bool(
-                    location.location_flags &
-                    xr.SpaceLocationFlags.ORIENTATION_VALID_BIT
-                )
+                hmd = poses[hmd_idx]
 
-                if pos_valid and ori_valid:
-                    q = location.pose.orientation
-                    p = location.pose.position
+                if hmd.bDeviceIsConnected and hmd.bPoseIsValid:
+                    m = hmd.mDeviceToAbsoluteTracking.m   # m[row][col]
 
-                    pitch, roll, yaw = quat_to_euler_deg(q.x, q.y, q.z, q.w)
-                    ty = float(p.y)
-                    tz = float(p.z)
+                    qx, qy, qz, qw = _matrix34_to_quat(m)
+                    pitch, roll, yaw = quat_to_euler_deg(qx, qy, qz, qw)
+                    ty = float(m[1][3])   # Y position (up)
+                    tz = float(m[2][3])   # Z position (backward, same sign as OpenXR)
 
                     frame = self._process(pitch, roll, yaw, ty, tz, t_start)
                     with self._lock:

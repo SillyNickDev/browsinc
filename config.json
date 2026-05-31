@@ -1,0 +1,21 @@
+{
+  "_comment": "BrowSync runtime configuration. All values are optional — omit any key to use the compiled-in default.",
+
+  "smoother": {
+    "_comment": "Per-AU spring-damper parameters. attack_hz: rise speed. decay_hz: fall speed. stiffness: spring constant. damping: 1.0 = critically damped, <1.0 = slightly bouncy.",
+    "BrowInnerUpLeft":  {"attack_hz": 8.0, "decay_hz": 3.0, "stiffness": 80.0, "damping": 0.9},
+    "BrowInnerUpRight": {"attack_hz": 8.0, "decay_hz": 3.0, "stiffness": 80.0, "damping": 0.9},
+    "BrowOuterUpLeft":  {"attack_hz": 7.0, "decay_hz": 2.5, "stiffness": 70.0, "damping": 0.85},
+    "BrowOuterUpRight": {"attack_hz": 7.0, "decay_hz": 2.5, "stiffness": 70.0, "damping": 0.85},
+    "BrowLowererLeft":  {"attack_hz": 5.0, "decay_hz": 4.0, "stiffness": 60.0, "damping": 1.0},
+    "BrowLowererRight": {"attack_hz": 5.0, "decay_hz": 4.0, "stiffness": 60.0, "damping": 1.0},
+    "BrowPinchLeft":    {"attack_hz": 6.0, "decay_hz": 3.5, "stiffness": 65.0, "damping": 1.0},
+    "BrowPinchRight":   {"attack_hz": 6.0, "decay_hz": 3.5, "stiffness": 65.0, "damping": 1.0}
+  },
+
+  "donation": {
+    "_comment": "Hugging Face Hub upload settings for training data donation. Set hf_repo_id to your private dataset repo (e.g. 'yourname/browsync-data'). HF_TOKEN must be set as an environment variable — do NOT put your token here.",
+    "hf_repo_id": "",
+    "auto_upload": false
+  }
+}
