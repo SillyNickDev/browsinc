@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("BrowSyncModule")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("0.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.1.0+9e4656bdccd72d42d36fff2a81bf0ed52f170e6f")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.1.0+8861e59aea5d7caca224b18bada77dd1031ff1b7")]
 [assembly: System.Reflection.AssemblyProductAttribute("BrowSyncModule")]
 [assembly: System.Reflection.AssemblyTitleAttribute("BrowSyncModule")]
 [assembly: System.Reflection.AssemblyVersionAttribute("0.1.0.0")]

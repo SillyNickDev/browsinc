@@ -15,7 +15,7 @@
 
   "donation": {
     "_comment": "Hugging Face Hub upload settings for training data donation. Set hf_repo_id to your private dataset repo (e.g. 'yourname/browsync-data'). HF_TOKEN must be set as an environment variable — do NOT put your token here.",
-    "hf_repo_id": "",
+    "hf_repo_id": "NickDoberman/BrowSyncDonationSet",
     "auto_upload": false
   }
 }
