@@ -2,7 +2,7 @@
 # Python 3.11+
 
 # Core ML
-torch==2.8.0
+torch==2.12.1
 onnx==1.21.0
 onnxruntime==1.18.1
 
