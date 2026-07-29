@@ -135,10 +135,60 @@ NUM_INPUTS = len(ALL_INPUT_FEATURES)  # 52
 INPUT_INDEX = {name: i for i, name in enumerate(ALL_INPUT_FEATURES)}
 OUTPUT_INDEX = {name: i for i, name in enumerate(BROW_OUTPUTS)}
 
+# ---------------------------------------------------------------------------
+# Feature value ranges
+# ---------------------------------------------------------------------------
+# Most features are unipolar [0, 1], but a number of them are bipolar [-1, 1].
+# Clamping a bipolar feature to [0, 1] silently destroys half its range — this
+# set is the single source of truth so that never happens again.
+
+SIGNED_FEATURES = frozenset(
+    HEAD_MOTION_FEATURES
+    + [
+        "GazeVerticalLeft", "GazeVerticalRight",
+        "GazeHorizontalLeft", "GazeHorizontalRight",
+        "PitchDelta", "EnergyDelta",
+        "EmotionValence",
+        "EyeOpenessDeltaLeft", "EyeOpenessDeltaRight",
+        "JawOpenDelta", "PitchDelta2", "EnergyDelta2",
+    ]
+)
+
+
+def feature_range(name: str) -> tuple:
+    """Return the (lo, hi) valid range for a named input feature."""
+    return (-1.0, 1.0) if name in SIGNED_FEATURES else (0.0, 1.0)
+
+
+# Vectorised form — FEATURE_LO[i] / FEATURE_HI[i] for the whole input vector.
+FEATURE_LO = np.array(
+    [-1.0 if n in SIGNED_FEATURES else 0.0 for n in ALL_INPUT_FEATURES], dtype=np.float32
+)
+FEATURE_HI = np.ones(NUM_INPUTS, dtype=np.float32)
+
 
 # ---------------------------------------------------------------------------
 # Frame dataclass — one timestep of data
 # ---------------------------------------------------------------------------
+
+# --- Label provenance -------------------------------------------------------
+# Where a frame's `targets` came from. This drives the training loss weight:
+# a frame labelled by RuleBasedEstimator carries no information the rule base
+# doesn't already have, so it must NOT be weighted like real ground truth.
+LABEL_SOURCE_QUEST_PRO = "quest_pro"   # hardware ground truth — fully trusted
+LABEL_SOURCE_OPENFACE  = "openface"    # vision-model AU estimates — good, not exact
+LABEL_SOURCE_SYNTHETIC = "synthetic"   # procedural ground truth, independent of rules
+LABEL_SOURCE_RULE      = "rule"        # pseudo-label from RuleBasedEstimator
+
+# Loss weight per label source. `rule` is deliberately small and non-zero: those
+# frames act as a "stay near the baseline" anchor rather than a learning signal.
+LABEL_SOURCE_WEIGHTS = {
+    LABEL_SOURCE_QUEST_PRO: 1.00,
+    LABEL_SOURCE_OPENFACE:  0.70,
+    LABEL_SOURCE_SYNTHETIC: 0.50,
+    LABEL_SOURCE_RULE:      0.05,
+}
+
 
 @dataclass
 class BrowFrame:
@@ -154,6 +204,19 @@ class BrowFrame:
     # targets are only populated for labelled (Quest Pro) sessions
     has_labels: bool = False
     session_id: str = ""
+    # Provenance of `targets`. Defaults are derived from has_labels for
+    # backward compatibility with sessions recorded before this field existed.
+    label_source: str = ""
+
+    def __post_init__(self):
+        if not self.label_source:
+            self.label_source = (
+                LABEL_SOURCE_QUEST_PRO if self.has_labels else LABEL_SOURCE_RULE
+            )
+
+    @property
+    def loss_weight(self) -> float:
+        return LABEL_SOURCE_WEIGHTS.get(self.label_source, LABEL_SOURCE_WEIGHTS[LABEL_SOURCE_RULE])
 
     def to_dict(self) -> dict:
         return {
@@ -162,6 +225,7 @@ class BrowFrame:
             "targets": self.targets.tolist(),
             "has_labels": self.has_labels,
             "session_id": self.session_id,
+            "label_source": self.label_source,
         }
 
     @staticmethod
@@ -172,6 +236,7 @@ class BrowFrame:
             targets=np.array(d["targets"], dtype=np.float32),
             has_labels=d["has_labels"],
             session_id=d.get("session_id", ""),
+            label_source=d.get("label_source", ""),   # __post_init__ backfills
         )
 
 

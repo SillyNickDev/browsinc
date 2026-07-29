@@ -40,7 +40,7 @@ import numpy as np
 
 from data.schema import (
     BrowFrame, INPUT_INDEX, OUTPUT_INDEX, BROW_OUTPUTS,
-    NUM_INPUTS, NUM_BROW_OUTPUTS,
+    NUM_INPUTS, NUM_BROW_OUTPUTS, LABEL_SOURCE_OPENFACE,
 )
 from inference.rules import RuleBasedEstimator
 
@@ -319,6 +319,11 @@ def convert_csv(
                 targets=tgt,
                 has_labels=True,
                 session_id=session_id,
+                # OpenFace AU intensities are a vision model's estimate, not
+                # hardware ground truth. Without this they would default to
+                # quest_pro and be trained on at full weight alongside real
+                # Quest Pro captures.
+                label_source=LABEL_SOURCE_OPENFACE,
             )
             out_f.write(json.dumps(frame.to_dict()) + "\n")
             written += 1

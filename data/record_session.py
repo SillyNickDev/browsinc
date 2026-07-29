@@ -44,7 +44,8 @@ from data.schema import (
     BrowFrame, INPUT_INDEX, NUM_INPUTS,
     BROW_OUTPUTS, HEAD_MOTION_FEATURES,
 )
-from ws_server.server import assemble_inputs
+from data.session_writer import SessionWriter
+from ws_server.server import assemble_inputs, inject_frame_deltas
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +89,9 @@ class SessionRecorder:
         self._prev_inputs: np.ndarray = np.zeros(NUM_INPUTS, dtype=np.float32)
         self._frame_count: int   = 0
         self._start_time:  float = time.monotonic()
-        self._out_file           = None
+        # SessionWriter flushes periodically. The previous raw file handle only
+        # flushed on close, so anything short of a clean Ctrl+C lost the session.
+        self._writer             = SessionWriter()
 
         # Latest VRCFT inputs (written by WS handler thread)
         self._vrcft_inputs: dict  = {}
@@ -130,14 +133,10 @@ class SessionRecorder:
     # -- File lifecycle ------------------------------------------------------
 
     def open(self):
-        self._output_path.parent.mkdir(parents=True, exist_ok=True)
-        self._out_file = open(self._output_path, "w", encoding="utf-8")
+        self._writer.start(self._output_path, self._session_id)
 
     def close(self):
-        if self._out_file:
-            self._out_file.flush()
-            self._out_file.close()
-            self._out_file = None
+        self._writer.stop()
 
     # -- Frame handling ------------------------------------------------------
 
@@ -153,38 +152,32 @@ class SessionRecorder:
         """
         with self._vrcft_lock:
             vrcft_snap = dict(self._vrcft_inputs)
-            age_s      = time.monotonic() - self._vrcft_ts / 1000.0
 
         # Skip if no VRCFT data has arrived yet at all
         if not vrcft_snap and self._frame_count == 0:
             return False
 
-        prosody_dict = self._mic.get_features()  if self._mic  is not None else {}
-        head_array   = self._head.get_features() if self._head is not None \
-                       else np.zeros(len(HEAD_MOTION_FEATURES), dtype=np.float32)
+        # MicrophoneProcessor / HeadMotionTracker expose `.latest`, not
+        # `get_features()`. The old calls raised AttributeError on every single
+        # frame; the exception escaped the WebSocket handler (which only caught
+        # ConnectionClosedError) and killed the client connection, so the
+        # recorder captured nothing at all unless run with --no_mic --no_head.
+        prosody_dict = self._mic.latest.to_feature_dict() if self._mic is not None else {}
+        head_array   = (self._head.latest.to_array() if self._head is not None
+                        else np.zeros(len(HEAD_MOTION_FEATURES), dtype=np.float32))
 
         vec = assemble_inputs(vrcft_snap, prosody_dict, head_array)
 
-        # Eye / jaw delta features (frame N-1 → N difference)
+        # Delta features. Uses the server's own helper so recorded sessions and
+        # live inference agree exactly — including PitchDelta2 / EnergyDelta2,
+        # which nothing here used to populate despite the comment claiming the
+        # mic supplied them.
         if self._frame_count > 0:
-            p = self._prev_inputs
-            vec[INPUT_INDEX["EyeOpenessDeltaLeft"]]  = float(np.clip(
-                vec[INPUT_INDEX["EyeOpenessLeft"]]  - p[INPUT_INDEX["EyeOpenessLeft"]],  -1.0, 1.0))
-            vec[INPUT_INDEX["EyeOpenessDeltaRight"]] = float(np.clip(
-                vec[INPUT_INDEX["EyeOpenessRight"]] - p[INPUT_INDEX["EyeOpenessRight"]], -1.0, 1.0))
-            vec[INPUT_INDEX["JawOpenDelta"]]         = float(np.clip(
-                vec[INPUT_INDEX["JawOpen"]]         - p[INPUT_INDEX["JawOpen"]],         -1.0, 1.0))
-        # PitchDelta2 / EnergyDelta2 come from mic processor directly
+            inject_frame_deltas(vec, self._prev_inputs)
 
         np.copyto(self._prev_inputs, vec)
 
-        frame = BrowFrame(
-            timestamp_ms=ts_ms,
-            inputs=vec,
-            has_labels=False,
-            session_id=self._session_id,
-        )
-        self._out_file.write(json.dumps(frame.to_dict()) + "\n")
+        self._writer.write(vec, timestamp_ms=ts_ms)
         self._frame_count += 1
         return True
 
@@ -236,7 +229,15 @@ async def _serve(recorder: SessionRecorder, port: int):
                 if t == "frame":
                     ts_ms = float(msg.get("ts", time.time() * 1000))
                     recorder.accept_vrcft(msg.get("inputs", {}), ts_ms)
-                    recorder.record_frame(ts_ms)
+                    # A failure on one frame must not tear down the session.
+                    # This is exactly how the get_features() bug went unnoticed:
+                    # the AttributeError propagated out of the message loop, past
+                    # a handler that only caught ConnectionClosedError, and
+                    # silently dropped the client on the very first frame.
+                    try:
+                        recorder.record_frame(ts_ms)
+                    except Exception as e:
+                        print(f"\n[recorder] Frame dropped: {type(e).__name__}: {e}")
                     try:
                         await ws.send(_brow_response(
                             ts_ms, recorder.mic_active, recorder.head_active
@@ -250,8 +251,10 @@ async def _serve(recorder: SessionRecorder, port: int):
                     except Exception:
                         pass
 
-        except websockets.exceptions.ConnectionClosedError:
+        except websockets.exceptions.ConnectionClosed:
             pass
+        except Exception as e:
+            print(f"\n[recorder] Client handler error: {type(e).__name__}: {e}")
         finally:
             clients.discard(ws)
 

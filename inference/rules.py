@@ -58,8 +58,24 @@ class RuleBasedEstimator:
     Output is in [0, 1] range matching VRCFT Unified Expressions convention.
     """
 
-    def __init__(self, weights: RuleWeights = None):
+    def __init__(self, weights: RuleWeights = None, deterministic: bool = False):
+        """
+        deterministic: disable the procedural anti-freeze noise and make
+            estimate() a pure function of the input frame.
+
+            This MUST be used for offline label generation and for computing
+            the training-time rule baseline. The noise term is time-accumulating
+            state; if it is left on, two calls on the same frame return different
+            values, and the difference between the target and the baseline becomes
+            unlearnable jitter that dominates the residual objective.
+        """
         self.w = weights or RuleWeights()
+        self.deterministic = deterministic
+        self._noise_phase = 0.0
+        self._time_acc = 0.0
+
+    def reset(self):
+        """Clear time-accumulating noise state (call between sessions)."""
         self._noise_phase = 0.0
         self._time_acc = 0.0
 
@@ -136,15 +152,21 @@ class RuleBasedEstimator:
         neg_furrow = max(0.0, -valence) * w.negative_valence_to_furrow * confidence
 
         # -- Procedural noise (anti-freeze baseline) ---------------------------
-        self._time_acc += dt_seconds
-        noise_inner = (
-            np.sin(2 * np.pi * w.noise_frequency_hz * self._time_acc) * 0.6
-            + np.sin(2 * np.pi * w.noise_frequency_hz * 1.3 * self._time_acc) * 0.4
-        ) * w.noise_amplitude
-        noise_outer = (
-            np.sin(2 * np.pi * w.noise_frequency_hz * 0.7 * self._time_acc + 1.1) * 0.7
-            + np.sin(2 * np.pi * w.noise_frequency_hz * 1.8 * self._time_acc) * 0.3
-        ) * w.noise_amplitude * 0.6
+        # Skipped entirely in deterministic mode so estimate() stays a pure
+        # function of `frame` — see __init__ docstring.
+        if self.deterministic:
+            noise_inner = 0.0
+            noise_outer = 0.0
+        else:
+            self._time_acc += dt_seconds
+            noise_inner = (
+                np.sin(2 * np.pi * w.noise_frequency_hz * self._time_acc) * 0.6
+                + np.sin(2 * np.pi * w.noise_frequency_hz * 1.3 * self._time_acc) * 0.4
+            ) * w.noise_amplitude
+            noise_outer = (
+                np.sin(2 * np.pi * w.noise_frequency_hz * 0.7 * self._time_acc + 1.1) * 0.7
+                + np.sin(2 * np.pi * w.noise_frequency_hz * 1.8 * self._time_acc) * 0.3
+            ) * w.noise_amplitude * 0.6
 
         # -- Compose outputs ---------------------------------------------------
 
@@ -211,11 +233,56 @@ class RuleBasedEstimator:
 
         return out
 
+    def estimate_baseline(
+        self,
+        frame: BrowFrame,
+        dt_seconds: float = 0.011,
+        include_head: bool = None,
+    ) -> np.ndarray:
+        """
+        The complete rule baseline: face/prosody rules PLUS head-motion rules.
+
+        This is THE definition of "the rule base" and every consumer must use it.
+        Previously the server applied head-motion rules at inference time while
+        training computed the baseline without them, so the model learned
+        residuals against one baseline and had them applied to a different one —
+        head motion can add up to ~1.0 to the inner-brow value.
+
+        include_head: None = auto-detect from whether head features are non-zero.
+        """
+        out = self.estimate(frame, dt_seconds=dt_seconds)
+        if include_head is None:
+            include_head = has_head_data(frame.inputs)
+        if include_head:
+            out = apply_head_motion_rules(frame.inputs, out)
+        return out
+
 # ---------------------------------------------------------------------------
 # Head-motion-aware rule weights extension
 # ---------------------------------------------------------------------------
 # These weights are separate so they can be tuned or disabled independently
 # from the face/prosody rules, and to keep the RuleWeights dataclass clean.
+
+_HEAD_FEATURE_INDICES = None
+
+
+def has_head_data(x: np.ndarray) -> bool:
+    """
+    True if the frame carries any non-zero head motion signal.
+
+    Used to decide whether the head-motion rules belong in the baseline. A
+    session recorded without SteamVR has all-zero head features, and applying
+    the head rules to them is a no-op anyway — but being explicit keeps the
+    training baseline identical to the serving baseline.
+    """
+    global _HEAD_FEATURE_INDICES
+    if _HEAD_FEATURE_INDICES is None:
+        from data.schema import HEAD_MOTION_FEATURES, INPUT_INDEX
+        _HEAD_FEATURE_INDICES = np.array(
+            [INPUT_INDEX[n] for n in HEAD_MOTION_FEATURES], dtype=np.int64
+        )
+    return bool(np.any(np.abs(x[_HEAD_FEATURE_INDICES]) > 1e-6))
+
 
 HEAD_MOTION_RULE_WEIGHTS = {
     # Roll (head tilt) — highest confidence head motion signal for brows
@@ -262,13 +329,13 @@ def apply_head_motion_rules(
 
     result = out.copy()
 
+    # INPUT_INDEX / OUTPUT_INDEX are module-level imports; re-importing them
+    # inside these closures ran an import lookup per feature per frame at 90fps.
     def f(name: str) -> float:
-        from data.schema import INPUT_INDEX
         idx = INPUT_INDEX.get(name)
         return float(x[idx]) if idx is not None else 0.0
 
     def o(name: str) -> int:
-        from data.schema import OUTPUT_INDEX
         return OUTPUT_INDEX[name]
 
     # -- Read head motion features ------------------------------------------

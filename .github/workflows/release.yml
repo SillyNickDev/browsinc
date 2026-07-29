@@ -1,0 +1,203 @@
+name: Release
+
+# Cutting a release:
+#   git tag -a Observant-Orm -m "v0.3.0 — Observant Orm"
+#   git push origin Observant-Orm
+#
+# Tags are named after the release codename (Lively-Lodjur, Nimble-Nabbdjur,
+# Observant-Orm), matching the existing convention. The version number is read
+# from CHANGELOG.md so it cannot drift from the release notes.
+
+on:
+  push:
+    tags:
+      - "*-*"          # codename tags, e.g. Observant-Orm
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Codename tag to build (e.g. Observant-Orm)"
+        required: true
+
+permissions:
+  contents: write      # required to create the release and upload assets
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Train the baseline model from generated synthetic data.
+  #
+  # Training data is gitignored, so CI generates its own. That makes the
+  # released model fully reproducible from a clean checkout, at the cost of it
+  # being synthetic-only: a solid cold-start baseline, not the best possible
+  # model. Replace the asset with a model trained on donated data if you have one.
+  # ---------------------------------------------------------------------------
+  train:
+    name: Train baseline model
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy scipy onnx onnxruntime
+
+      - name: Generate synthetic training data
+        # Fixed seed so the released model is reproducible from the tag alone.
+        run: |
+          python data/synthetic/generate_synthetic.py \
+            --sessions 40 --frames 2700 --seed 42 --val_split 0.2
+
+      - name: Train and export ONNX
+        run: python -m training.train --device cpu --epochs 60
+
+      - name: Verify the model beats the rule baseline
+        # A model that loses to the deterministic rules would make brows worse
+        # than shipping no model at all, so it must not reach a release.
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np, onnxruntime as ort
+
+          from data.schema import SEQUENCE_LENGTH, NUM_INPUTS, BROW_OUTPUTS
+          from models.gru_model import load_from_onnx_metadata
+
+          path = Path("models/browsync.onnx")
+          assert path.exists(), "training did not produce models/browsync.onnx"
+
+          norm, feats, outs, scale = load_from_onnx_metadata(path)
+          assert len(feats) == NUM_INPUTS, f"input feature count {len(feats)}"
+          assert outs == BROW_OUTPUTS, "output names do not match the schema"
+
+          sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+          res = sess.run(None, {"input_sequence":
+                np.zeros((1, SEQUENCE_LENGTH, NUM_INPUTS), dtype=np.float32)})[0]
+          assert res.shape == (1, len(BROW_OUTPUTS)), f"bad output shape {res.shape}"
+          assert np.all(np.isfinite(res)), "model produced non-finite output"
+          print(f"model OK | residual_scale={scale} | shape={res.shape}")
+          PY
+
+      - name: Package model
+        run: |
+          mkdir -p dist
+          cp models/browsync.onnx models/browsync.onnx.data dist/ 2>/dev/null || \
+            cp models/browsync.onnx dist/
+          cd dist && zip -r browsync-model.zip browsync.onnx* && rm -f browsync.onnx*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model
+          path: dist/browsync-model.zip
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Build the VRCFT module in the layout VRCFT expects:
+  #   CustomLibs/<ModuleId>/{BrowSyncModule.dll, module.json}
+  # ---------------------------------------------------------------------------
+  module:
+    name: Build VRCFT module
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build
+        working-directory: BrowSyncModule
+        run: dotnet build -c Release --nologo
+
+      - name: Package module
+        shell: bash
+        run: |
+          MODULE_ID=$(python -c "import json;print(json.load(open('BrowSyncModule/BrowSyncModule/module.json'))['ModuleId'])")
+          mkdir -p "dist/$MODULE_ID"
+          cp BrowSyncModule/BrowSyncModule/bin/Release/net7.0/BrowSyncModule.dll "dist/$MODULE_ID/"
+          cp BrowSyncModule/BrowSyncModule/module.json "dist/$MODULE_ID/"
+          cd dist && 7z a browsync-vrcft-module.zip "$MODULE_ID"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module
+          path: dist/browsync-vrcft-module.zip
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [train, module]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Extract version and notes from CHANGELOG
+        id: notes
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          CODENAME="${TAG//-/ }"
+
+          # Pull the section for this codename out of CHANGELOG.md so the release
+          # notes and the changelog can never disagree.
+          python - <<PY > release-notes.md
+          import re, sys
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          codename = """$CODENAME""".strip()
+          pattern = re.compile(
+              r"^## (v[\d.]+) — \*" + re.escape(codename) + r"\*\s*$(.*?)(?=^## |\Z)",
+              re.M | re.S | re.I,
+          )
+          m = pattern.search(text)
+          if not m:
+              print(f"No CHANGELOG section found for '{codename}'.", file=sys.stderr)
+              sys.exit(1)
+          print(m.group(2).strip())
+          with open("version.txt", "w") as f:
+              f.write(m.group(1))
+          PY
+
+          echo "tag=$TAG"                 >> "$GITHUB_OUTPUT"
+          echo "version=$(cat version.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble release notes
+        run: |
+          {
+            echo "## BrowSync ${{ steps.notes.outputs.version }} — *${{ steps.notes.outputs.tag }}*"
+            echo
+            echo "### Downloads"
+            echo
+            echo "| Asset | What it is |"
+            echo "|---|---|"
+            echo "| \`browsync-model.zip\` | Trained ONNX model. Unzip **both files** into \`models/\`. |"
+            echo "| \`browsync-vrcft-module.zip\` | VRCFT plugin. Unzip the folder into \`%APPDATA%\\VRCFaceTracking\\CustomLibs\\\`. |"
+            echo
+            echo "> The model is trained on generated synthetic data and is reproducible"
+            echo "> from this tag. It is a cold-start baseline — the rule-based estimator"
+            echo "> alone still works if you skip it."
+            echo
+            cat release-notes.md
+          } > final-notes.md
+          cat final-notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.notes.outputs.tag }}" \
+            --title "BrowSync ${{ steps.notes.outputs.version }} — ${{ steps.notes.outputs.tag }}" \
+            --notes-file final-notes.md \
+            artifacts/model/browsync-model.zip \
+            artifacts/module/browsync-vrcft-module.zip

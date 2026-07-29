@@ -1,0 +1,13 @@
+{
+  "InstallationState": 0,
+  "ModuleId": "b8f3c2a1-4d6e-4f9b-a7c5-2e1d9f0b3a84",
+  "Version": "0.3.0",
+  "IsLocal": true,
+  "AuthorName": "Nick Doberman",
+  "ModuleName": "BrowSync",
+  "ModuleDescription": "Inferred eyebrow tracking. Estimates the 8 Unified Expressions brow shapes from eye, lower-face, head-motion and microphone prosody data via a local inference server.",
+  "UsageInstructions": "Start the BrowSync Python server (python -m ws_server.server) before launching VRCFaceTracking. The module connects to ws://localhost:7720.",
+  "ModulePageUrl": "https://github.com/NickDoberman/BrowSync",
+  "DllFileName": "BrowSyncModule.dll",
+  "FileHash": null
+}

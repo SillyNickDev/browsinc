@@ -37,6 +37,14 @@ class PreviewStatus:
     outputs: dict = field(default_factory=dict)   # {AU_name: float}
     model_loaded: bool = False
     calib_phase: str = "settling"   # "settling" | "locked" | "degraded"
+    # Why head tracking is in its current state, so the UI can distinguish
+    # "SteamVR isn't running" from "SteamVR is up but the HMD is asleep".
+    # "unavailable" | "waiting for HMD pose" | "calibrating" | "calibrated"
+    head_status: str = "unavailable"
+    # Recording state, surfaced by the TUI's Record indicator.
+    recording: bool = False
+    recording_frames: int = 0
+    recording_elapsed_s: float = 0.0
 
 
 # ---------------------------------------------------------------------------

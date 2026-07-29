@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import threading
 import uuid
@@ -39,8 +40,10 @@ import websockets
 
 from data.schema import (
     BrowFrame, NormStats, NUM_INPUTS, INPUT_INDEX, BROW_OUTPUTS,
-    HEAD_MOTION_FEATURES, PROSODY_FEATURES, SEQUENCE_LENGTH
+    HEAD_MOTION_FEATURES, PROSODY_FEATURES, SEQUENCE_LENGTH,
+    LABEL_SOURCE_QUEST_PRO,
 )
+from data.session_writer import SessionWriter
 from inference.rules import RuleBasedEstimator, apply_head_motion_rules
 from inference.smoother import BrowSmoother
 from inference.head_motion import HeadMotionTracker
@@ -76,7 +79,27 @@ log = logging.getLogger("browsync")
 
 DEFAULT_PORT = 7720
 DONATION_DIR = Path("data/sessions/donated")
-DONATION_DIR.mkdir(parents=True, exist_ok=True)
+
+# Filename tags come from user input, so keep them to characters that cannot
+# escape the directory or break the shell.
+_TAG_SAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _sanitise_tag(tag: str) -> str:
+    return _TAG_SAFE.sub("", tag)[:32]
+
+
+def _donation_dir() -> Path:
+    """
+    Resolve (and create on demand) the donation directory.
+
+    This used to run `DONATION_DIR.mkdir()` at module import, so merely
+    importing the server — which training/tests do, for assemble_inputs — had
+    the side effect of creating directories in whatever the working directory
+    happened to be.
+    """
+    DONATION_DIR.mkdir(parents=True, exist_ok=True)
+    return DONATION_DIR
 
 LOG_DIR = Path("logs")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -137,6 +160,54 @@ def assemble_inputs(
     return vec
 
 
+def inject_frame_deltas(vec: np.ndarray, prev: np.ndarray) -> None:
+    """
+    Compute eye/jaw frame-to-frame deltas in-place (matches record_session.py).
+
+    Also fills PitchDelta2 / EnergyDelta2. Those two features were previously
+    never written by any live code path, so they sat at exactly 0.0 during
+    inference while the synthetic training data supplied real values — the model
+    could learn to lean on a signal that is always zero in production. They are
+    defined here as the frame-to-frame change in the corresponding first
+    derivative, and data/synthetic/generate_synthetic.py reproduces this exactly.
+    """
+    vec[INPUT_INDEX["EyeOpenessDeltaLeft"]]  = float(np.clip(
+        vec[INPUT_INDEX["EyeOpenessLeft"]]  - prev[INPUT_INDEX["EyeOpenessLeft"]],  -1.0, 1.0))
+    vec[INPUT_INDEX["EyeOpenessDeltaRight"]] = float(np.clip(
+        vec[INPUT_INDEX["EyeOpenessRight"]] - prev[INPUT_INDEX["EyeOpenessRight"]], -1.0, 1.0))
+    vec[INPUT_INDEX["JawOpenDelta"]]         = float(np.clip(
+        vec[INPUT_INDEX["JawOpen"]]         - prev[INPUT_INDEX["JawOpen"]],         -1.0, 1.0))
+
+    vec[INPUT_INDEX["PitchDelta2"]]  = float(np.clip(
+        vec[INPUT_INDEX["PitchDelta"]]  - prev[INPUT_INDEX["PitchDelta"]],  -1.0, 1.0))
+    vec[INPUT_INDEX["EnergyDelta2"]] = float(np.clip(
+        vec[INPUT_INDEX["EnergyDelta"]] - prev[INPUT_INDEX["EnergyDelta"]], -1.0, 1.0))
+
+
+def _offer(q: asyncio.Queue, msg: str) -> None:
+    """
+    Put `msg` on a bounded queue, discarding the oldest entry if it is full.
+
+    This runs ON the event loop, scheduled via call_soon_threadsafe. Scheduling
+    `q.put_nowait` directly meant the caller's try/except only guarded the
+    *scheduling*, never the deferred call — so a client that stalled for more
+    than ~110ms (10 frames at 90fps) raised an unhandled QueueFull inside the
+    loop callback on every subsequent frame.
+
+    Dropping the oldest rather than the newest is deliberate: this is a realtime
+    pose stream, so a late consumer should catch up on current values rather
+    than replay a backlog of stale ones.
+    """
+    try:
+        q.put_nowait(msg)
+    except asyncio.QueueFull:
+        try:
+            q.get_nowait()
+            q.put_nowait(msg)
+        except (asyncio.QueueEmpty, asyncio.QueueFull):
+            pass
+
+
 def determine_mode(
     has_model: bool,
     eye_face_active: bool,
@@ -155,8 +226,11 @@ def determine_mode(
         return "noise_only"
 
     if not eye_face_active:
-        # Fallback: mic and/or head only
-        return "mic_head"
+        if mic_active and head_active:
+            return "mic_head"
+        if head_active:
+            return "head_only"
+        return "mic_head"   # mic only (head features will be zero)
 
     # We have eye/face data
     if has_model and requested_mode == "ml":
@@ -216,6 +290,7 @@ class InferenceEngine:
         self._load_model(onnx_path)
 
         self._rule_est = RuleBasedEstimator()
+        self._recorder = SessionWriter()
         self._smoother = BrowSmoother()
 
         # Shared latest output — written by inference thread, read by WS handler
@@ -262,6 +337,10 @@ class InferenceEngine:
         self._last_eye_face_active: bool = False
         self._last_mic_active: bool      = False
         self._last_head_active: bool     = False
+
+        self._requested_mode: str = "ml"
+        self._prev_inputs: Optional[np.ndarray] = None
+        self._input_frame_count: int = 0
 
         # --- Session event log (crash-safe: append + flush per event) ---
         self._session_log = self._open_session_log()
@@ -326,7 +405,14 @@ class InferenceEngine:
     # -- Calibration state ---------------------------------------------------
 
     def _calibration_phase(self) -> str:
-        """Overall calibration phase: settling | locked | degraded."""
+        """Overall calibration phase: settling | locked | degraded.
+
+        `waiting_for_pose` is deliberately NOT "settling": SteamVR can be up
+        with the headset asleep, and reporting that as settling left the UI
+        showing "calibrating" forever with nothing actually in progress.
+        """
+        if getattr(self.head_tracker, "waiting_for_pose", False):
+            return "degraded"
         if self.head_tracker.settling or self.mic.settling:
             return "settling"
         if self.head_tracker.calibrated and self.mic.is_available:
@@ -348,6 +434,8 @@ class InferenceEngine:
             "phase":           phase,
             "head_calibrated": self.head_tracker.calibrated,
             "head_settling":   self.head_tracker.settling,
+            "head_status":     getattr(self.head_tracker, "status_text", "unknown"),
+            "head_waiting_for_pose": getattr(self.head_tracker, "waiting_for_pose", False),
             "head_ready_in_ms": self.head_tracker.ready_in_ms,
             "mic_settling":    self.mic.settling,
             "mic_ready_in_ms": self.mic.ready_in_ms,
@@ -358,11 +446,23 @@ class InferenceEngine:
 
     def _load_model(self, onnx_path: Optional[Path]):
         if not onnx_path or not Path(onnx_path).exists():
-            log.warning("No ONNX model — rules/fallback only.")
+            # The model ships as a release asset rather than in the repo, so a
+            # fresh clone legitimately has no model. Say where to get it instead
+            # of a bare warning that looks like a failure.
+            log.warning(
+                "No ONNX model found — running on the rule-based estimator only. "
+                "Brows still work; the model refines them. Download "
+                "browsync-model.zip from "
+                "https://github.com/SillyNickDev/browsinc/releases and unzip "
+                "both files into models/, or train one with: "
+                "python data/synthetic/generate_synthetic.py && python -m training.train"
+            )
             return
         try:
             import onnxruntime as ort
-            norm_stats, _, _ = load_from_onnx_metadata(onnx_path)
+            # residual_scale comes from the model file, so a model trained with
+            # a different scale is served with that scale automatically.
+            norm_stats, _, _, residual_scale = load_from_onnx_metadata(onnx_path)
             ort_sess = ort.InferenceSession(
                 str(onnx_path), providers=["CPUExecutionProvider"]
             )
@@ -370,17 +470,24 @@ class InferenceEngine:
             class _OrtInf(BrowSyncInference):
                 def __init__(self_i):
                     self_i.norm_stats     = norm_stats
-                    self_i.residual_scale = 0.4
+                    self_i.residual_scale = residual_scale
                     self_i._ort           = ort_sess
                     self_i._buffer        = np.zeros(
                         (SEQUENCE_LENGTH, NUM_INPUTS), dtype=np.float32
                     )
+                    self_i._primed        = False
                     self_i._last_residual = np.zeros(len(BROW_OUTPUTS), dtype=np.float32)
 
                 def push_frame(self_i, raw_inputs, rule_est):
                     normed = self_i.norm_stats.normalise(raw_inputs)
-                    self_i._buffer[:-1] = self_i._buffer[1:]
-                    self_i._buffer[-1]  = normed
+                    if not self_i._primed:
+                        # See BrowSyncInference.push_frame — avoid 333ms of
+                        # reacting to a fabricated all-zeros history.
+                        self_i._buffer[:] = normed
+                        self_i._primed    = True
+                    else:
+                        self_i._buffer[:-1] = self_i._buffer[1:]
+                        self_i._buffer[-1]  = normed
                     seq = self_i._buffer[np.newaxis]
                     res = self_i._ort.run(None, {"input_sequence": seq})[0].squeeze(0)
                     self_i._last_residual = res  # store for external median filtering
@@ -390,11 +497,14 @@ class InferenceEngine:
 
                 def reset_buffer(self_i):
                     self_i._buffer[:]        = 0.0
+                    self_i._primed           = False
                     self_i._last_residual[:] = 0.0
 
             self._inference = _OrtInf()
             self.has_model  = True
-            log.info(f"Model loaded from {onnx_path}")
+            log.info(
+                f"Model loaded from {onnx_path} (residual_scale={residual_scale:.3f})"
+            )
         except Exception as e:
             log.error(f"Failed to load ONNX model: {e}")
 
@@ -419,10 +529,80 @@ class InferenceEngine:
             self._vrcft_inputs = inputs
             self._vrcft_ts = time.monotonic()
 
+    def set_requested_mode(self, mode: str):
+        self._requested_mode = mode
+
     def reset_buffer(self):
         if self._inference:
             self._inference.reset_buffer()
         self._gru_residual_buf.clear()
+
+    # -- Recording -----------------------------------------------------------
+
+    def start_recording(self, subject: str = "") -> dict:
+        """
+        Begin teeing assembled input frames to a session file.
+
+        Recording runs alongside normal inference — the user keeps their brows
+        while contributing data. Returns a dict describing the outcome.
+        """
+        if self._recorder.is_recording:
+            return {"status": "already_recording",
+                    "path": str(self._recorder.path)}
+
+        # session_id is written into every frame and is echoed in the upload
+        # metadata, so it must be an opaque UUID. The subject tag stays in the
+        # local FILENAME only — putting it in session_id would publish whatever
+        # the user typed to a public dataset.
+        session_id = f"recorded_{uuid.uuid4().hex}"
+        tag        = f"_{_sanitise_tag(subject)}" if subject else ""
+        path       = _donation_dir() / f"recorded{tag}_{uuid.uuid4().hex[:12]}.jsonl"
+
+        sources = {
+            "eye_face": (time.monotonic() - self._vrcft_ts) < VRCFT_STALE_THRESHOLD,
+            "mic":      self.mic.is_available and not self.mic.settling,
+            "head":     self.head_tracker.is_available,
+        }
+        self._recorder.start(path, session_id, sources)
+        self._log_event("recording_start", {"session_id": session_id, **sources})
+        log.info(f"[Recording] Started -> {path}")
+        return {"status": "recording", "session_id": session_id, "path": str(path)}
+
+    def stop_recording(self) -> dict:
+        """Close the current recording and return a summary."""
+        summary = self._recorder.stop()
+        if summary is None:
+            return {"status": "not_recording"}
+
+        self._log_event("recording_stop", {
+            "session_id":  summary.session_id,
+            "frame_count": summary.frame_count,
+            "duration_s":  round(summary.duration_s, 1),
+        })
+        log.info(
+            f"[Recording] Stopped — {summary.frame_count} frames "
+            f"({summary.duration_s:.0f}s) -> {summary.path}"
+        )
+        return {
+            "status":      "stopped",
+            "session_id":  summary.session_id,
+            "path":        str(summary.path),
+            "frame_count": summary.frame_count,
+            "duration_s":  summary.duration_s,
+            "is_useful":   summary.is_useful,
+        }
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recorder.is_recording
+
+    @property
+    def recording_frames(self) -> int:
+        return self._recorder.frame_count
+
+    @property
+    def recording_elapsed_s(self) -> float:
+        return self._recorder.elapsed_s
 
     def recalibrate(self, target: str) -> dict:
         """
@@ -456,8 +636,11 @@ class InferenceEngine:
         if target == "head":
             return {"target": "head", "status": "settling", "ready_in_ms": 2500}
         if target == "mic":
+            # `or 10000` reported a 10s wait whenever ready_in_ms was legitimately
+            # 0, i.e. exactly when the mic was already settled.
+            ready = self.mic.ready_in_ms
             return {"target": "mic", "status": "settling",
-                    "ready_in_ms": self.mic.ready_in_ms or 10000}
+                    "ready_in_ms": ready if ready is not None else 10000}
         return {"target": "all", "status": "settling", "ready_in_ms": 10000}
 
     # -- Engine lifecycle ----------------------------------------------------
@@ -497,8 +680,9 @@ class InferenceEngine:
                 with self._sub_lock:
                     for q in list(self._subscribers):
                         try:
-                            self._loop.call_soon_threadsafe(q.put_nowait, msg)
-                        except Exception:
+                            self._loop.call_soon_threadsafe(_offer, q, msg)
+                        except RuntimeError:
+                            # Loop shut down between the is_running() check and here.
                             pass
 
             # Update preview
@@ -542,7 +726,7 @@ class InferenceEngine:
             self._last_head_active = head_actual
 
         mode = determine_mode(
-            self.has_model, eye_face_active, mic_actual, head_active, "ml"
+            self.has_model, eye_face_active, mic_active, head_active, self._requested_mode
         )
 
         # Detect mode change → start crossfade and log
@@ -562,16 +746,35 @@ class InferenceEngine:
         else:
             prosody_dict = prosody.to_feature_dict() if mic_actual else {}
             inputs = assemble_inputs(
-                vrcft_inputs if eye_face_actual else {},
+                vrcft_inputs if eye_face_active else {},
                 prosody_dict,
                 head_array,
             )
 
-            frame    = BrowFrame(timestamp_ms=time.time() * 1000, inputs=inputs)
-            rule_out = self._rule_est.estimate(frame, dt_seconds=dt)
+            if self._input_frame_count > 0 and self._prev_inputs is not None:
+                inject_frame_deltas(inputs, self._prev_inputs)
 
-            if head_actual:
-                rule_out = apply_head_motion_rules(inputs, rule_out)
+            if self._prev_inputs is None:
+                self._prev_inputs = np.zeros(NUM_INPUTS, dtype=np.float32)
+            np.copyto(self._prev_inputs, inputs)
+            self._input_frame_count += 1
+
+            # Recording tee. This is deliberately the SAME vector inference is
+            # about to consume — deltas already injected — so a recorded frame
+            # is byte-identical to what the model saw. Recording through a
+            # second assembly path is how training and serving drift apart.
+            if self._recorder.is_recording:
+                self._recorder.write(inputs, timestamp_ms=time.time() * 1000)
+
+            frame    = BrowFrame(timestamp_ms=time.time() * 1000, inputs=inputs)
+            # estimate_baseline() == estimate() + head-motion rules. Training
+            # computes the baseline through the same call, so the residual the
+            # model learned is applied on top of the baseline it was trained
+            # against. These used to diverge: head motion contributes up to ~1.0
+            # to the inner brow and was only ever applied at inference.
+            rule_out = self._rule_est.estimate_baseline(
+                frame, dt_seconds=dt, include_head=head_actual
+            )
 
             if mode == "mic_head":
                 rule_out *= 0.7
@@ -648,6 +851,10 @@ class InferenceEngine:
             outputs={name: float(outputs[i]) for i, name in enumerate(BROW_OUTPUTS)},
             model_loaded=self.has_model,
             calib_phase=self._calibration_phase(),
+            head_status=getattr(self.head_tracker, "status_text", "unavailable"),
+            recording=self._recorder.is_recording,
+            recording_frames=self._recorder.frame_count,
+            recording_elapsed_s=self._recorder.elapsed_s,
         )
         self.preview.update(status)
 
@@ -691,6 +898,53 @@ class BrowSyncServer:
 
     def recalibrate(self, target: str) -> None:
         self._engine.recalibrate(target)
+
+    def start_recording(self, subject: str = "") -> dict:
+        return self._engine.start_recording(subject)
+
+    def stop_recording(self) -> dict:
+        return self._engine.stop_recording()
+
+    @property
+    def is_recording(self) -> bool:
+        return self._engine.is_recording
+
+    def donate_sessions(self) -> str:
+        """
+        Upload consented recordings through the ingest endpoint.
+
+        Replaces the old direct-to-Hub path, which required every contributor to
+        hold a write token for the dataset. The token now lives server-side in
+        the ingest Space; see ingest_space/README.md.
+        """
+        from inference.consent import ConsentState
+        from inference.donation import DonationClient
+
+        consent = ConsentState.load()
+        if not consent.allows_upload:
+            return "Data sharing is not enabled — nothing was uploaded."
+
+        client = DonationClient()
+        if not client.is_configured:
+            return "No donation.ingest_url configured in config.json."
+
+        pending = list(DonationClient.pending_sessions(_donation_dir()))
+        if not pending:
+            return "No new recordings to share. Press Ctrl+R to record one."
+
+        results = client.upload_pending(_donation_dir(), consent)
+        ok      = [r for r in results if r.ok]
+        failed  = [r for r in results if not r.ok]
+
+        frames = sum(r.frames for r in ok)
+        if not failed:
+            return f"Shared {len(ok)} session(s), {frames:,} frames. Thank you."
+
+        first = failed[0].message
+        return (
+            f"Shared {len(ok)}/{len(results)} session(s). "
+            f"{len(failed)} failed ({first}). They stay on disk and will retry."
+        )
 
     def donate_to_hub(self) -> str:
         """
@@ -790,6 +1044,7 @@ class BrowSyncServer:
 
                     elif t == "set_mode":
                         session.requested_mode = msg.get("mode", "ml")
+                        self._engine.set_requested_mode(session.requested_mode)
                         await ws.send(json.dumps({"type": "mode_ack", "mode": session.requested_mode}))
 
                     elif t == "get_status":
@@ -805,6 +1060,14 @@ class BrowSyncServer:
                     elif t == "get_calibration":
                         calib = self._engine.get_calibration_status()
                         await ws.send(json.dumps({"type": "calibration", **calib}))
+
+                    elif t == "start_recording":
+                        ack = self._engine.start_recording(msg.get("subject", ""))
+                        await ws.send(json.dumps({"type": "recording_ack", **ack}))
+
+                    elif t == "stop_recording":
+                        ack = self._engine.stop_recording()
+                        await ws.send(json.dumps({"type": "recording_ack", **ack}))
 
                     elif t in ("frame", "labelled_frame"):
                         inputs = msg.get("inputs", {})
@@ -828,7 +1091,9 @@ class BrowSyncServer:
         if not session.donation_session_id:
             sid = str(uuid.uuid4())
             session.donation_session_id = sid
-            session.donation_file = open(DONATION_DIR / f"{sid}.jsonl", "w")
+            session.donation_file = open(
+                _donation_dir() / f"{sid}.jsonl", "w", encoding="utf-8"
+            )
 
         head_array   = self._head.latest.to_array()
         prosody      = self._mic.latest.to_feature_dict()
@@ -839,6 +1104,10 @@ class BrowSyncServer:
             "inputs":         full_inputs.tolist(),
             "targets":        [gt.get(name, 0.0) for name in BROW_OUTPUTS],
             "has_labels":     True,
+            # Hardware ground truth from a Quest Pro — the only client path that
+            # produces real brow labels. Marked explicitly so training weights it
+            # at 1.0 rather than inferring it from has_labels.
+            "label_source":   LABEL_SOURCE_QUEST_PRO,
             "session_id":     session.donation_session_id,
             "consent_version": consent,
         }
@@ -905,7 +1174,9 @@ def main():
         app     = BrowSyncApp(
             server_run_coro=server.run(),
             on_recalibrate=server.recalibrate,
-            on_donate=server.donate_to_hub,
+            on_donate=server.donate_sessions,
+            on_start_recording=server.start_recording,
+            on_stop_recording=server.stop_recording,
         )
         bridge.set_app(app)
         try:

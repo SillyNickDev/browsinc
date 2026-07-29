@@ -8,45 +8,118 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Platforms>AnyCPU</Platforms>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
-    <Version>0.1.0</Version>
+    <Version>0.3.0</Version>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <!--
+      VRCFT ships net7.0 assemblies that bind against 10.0.0 framework packages,
+      so the package references below are intentionally "newer than" the target
+      framework in order to match the host process. That combination is exactly
+      what these two warnings describe, and both are expected here:
+        NU1701/TFM support - package not tested against net7.0
+        MSB3277            - System.Text.Json 7.0.0 (ref pack) vs 10.0.0 (VRCFT)
+      System.Text.Json is resolved from the host at runtime and the APIs this
+      module uses (Utf8JsonWriter, JsonDocument) are stable across both.
+    -->
+    <SuppressTfmSupportBuildWarnings>true</SuppressTfmSupportBuildWarnings>
+  </PropertyGroup>
+
+  <!--
+    VRCFT assemblies. Both are net7.0, which is why this project targets net7.0:
+    the module is loaded into the VRCFaceTracking process and must match its
+    runtime. Do not "upgrade" the TargetFramework without upgrading VRCFT.
+
+    Resolved from libs/ first, falling back to an installed VRCFT. The Core
+    reference previously pointed only at $(APPDATA)\VRCFaceTracking, which does
+    not exist on a machine without VRCFT installed — the build appeared to work
+    only because MSBuild happened to resolve the assembly name out of libs/.
+  -->
+  <PropertyGroup>
+    <VrcftLibDir Condition="Exists('libs\VRCFaceTracking.Core.dll')">libs</VrcftLibDir>
+    <VrcftLibDir Condition="'$(VrcftLibDir)' == ''">$(APPDATA)\VRCFaceTracking</VrcftLibDir>
   </PropertyGroup>
 
   <ItemGroup>
-    <!--
-      Reference VRCFaceTracking.Core from the VRCFT install directory.
-      Adjust the path if VRCFT is installed to a non-default location.
-      The default Steam install path is used here.
-    -->
     <Reference Include="VRCFaceTracking.Core">
-      <HintPath>$(APPDATA)\VRCFaceTracking\VRCFaceTracking.Core.dll</HintPath>
+      <HintPath>$(VrcftLibDir)\VRCFaceTracking.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="VRCFaceTracking.SDK">
+      <HintPath>$(VrcftLibDir)\VRCFaceTracking.SDK.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
 
-<!-- Add to your BrowSyncModule.csproj -->
-<ItemGroup>
-  <Reference Include="VRCFaceTracking.SDK">
-    <HintPath>libs\VRCFaceTracking.SDK.dll</HintPath>
-    <Private>false</Private>
-  </Reference>
-</ItemGroup>
-
   <ItemGroup>
-  <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.8" />
-  <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-</ItemGroup>
+    <!--
+      Only ILogger and the Log* extension methods are used, so Abstractions is
+      enough. This was the full Microsoft.Extensions.Logging package, which
+      additionally pulled in DependencyInjection, DependencyInjection.
+      Abstractions, Options, Primitives and DiagnosticSource — none of which
+      this module references.
+
+      The version deliberately matches what libs\VRCFaceTracking.Core.dll binds
+      against (10.0.0). Dropping to a 7.0.x package to match the net7.0 target
+      framework looks tidier but is wrong: the module is loaded into VRCFT's
+      process and must agree with the host on this assembly's identity.
+
+      ExcludeAssets=runtime so no copy is deployed alongside the module — VRCFT
+      supplies the implementation at runtime.
+    -->
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.8">
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
 
   <ItemGroup>
     <Folder Include="Assets\" />
   </ItemGroup>
 
   <!--
-    Build event: copies the compiled DLL straight to VRCFT's CustomLibs folder
-    so you don't have to manually copy it after every build.
-    Comment this out if you want to control deployment manually.
+    Copy the built module into VRCFT's plugin folder.
+
+    Gated on the folder existing. Without the condition, a machine without
+    VRCFT installed got twelve MSB3026 copy-retry warnings on every clean
+    build as MSBuild retried a destination that was never going to appear.
+    ContinueOnError stays for the case where VRCFT is installed but running
+    and holding a lock on the DLL.
   -->
-  <Target Name="DeployToVRCFT" AfterTargets="Build">
-    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(APPDATA)\VRCFaceTracking\CustomLibs" SkipUnchangedFiles="true" ContinueOnError="true" />
+  <PropertyGroup>
+    <VrcftCustomLibs>$(APPDATA)\VRCFaceTracking\CustomLibs</VrcftCustomLibs>
+    <!--
+      VRCFT 5.x discovers modules as CustomLibs\<ModuleId>\ containing the DLL
+      plus a module.json manifest — that is how every module installed from the
+      registry is laid out. This previously deployed a bare DLL to the CustomLibs
+      root with no manifest, which is not the layout the module loader expects.
+      The GUID must match ModuleId in module.json.
+    -->
+    <VrcftModuleId>b8f3c2a1-4d6e-4f9b-a7c5-2e1d9f0b3a84</VrcftModuleId>
+    <VrcftModuleDir>$(VrcftCustomLibs)\$(VrcftModuleId)</VrcftModuleDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Update="module.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="DeployToVRCFT" AfterTargets="Build" Condition="Exists('$(VrcftCustomLibs)')">
+    <MakeDir Directories="$(VrcftModuleDir)" />
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll;module.json"
+          DestinationFolder="$(VrcftModuleDir)"
+          SkipUnchangedFiles="true"
+          Retries="2"
+          ContinueOnError="true" />
+    <Message Importance="high" Text="[BrowSync] Deployed to $(VrcftModuleDir)" />
+    <!--
+      Remove the stale loose DLL from earlier builds. Leaving it there risks
+      VRCFT loading the module twice, with two WebSocket clients fighting over
+      the same eight brow shapes.
+    -->
+    <Delete Files="$(VrcftCustomLibs)\$(AssemblyName).dll" ContinueOnError="true" />
+  </Target>
+
+  <Target Name="WarnNoVRCFT" AfterTargets="Build" Condition="!Exists('$(VrcftCustomLibs)')">
+    <Message Importance="high"
+             Text="[BrowSync] VRCFT not found at $(VrcftCustomLibs) — skipping deploy. Copy $(AssemblyName).dll there manually." />
   </Target>
 
 </Project>

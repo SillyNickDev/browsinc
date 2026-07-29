@@ -164,8 +164,11 @@ def convert_file(
     vecs = [_vec_from_dict(r["inputs"]) for r in raw_rows]
     _inject_deltas(vecs)
 
-    # Rule-based pseudo-labels (will be used by training as unlabelled targets)
-    rule_est = RuleBasedEstimator()
+    # Rule-based pseudo-labels. deterministic=True disables the estimator's
+    # time-accumulating procedural noise: without it, targets carry a moving
+    # sine offset that training cannot learn, and which becomes the dominant
+    # signal in the residual objective.
+    rule_est = RuleBasedEstimator(deterministic=True)
 
     subject_tag = f"_{subject_id}" if subject_id else ""
     session_id  = f"converted{subject_tag}_{uuid.uuid4().hex[:8]}"
@@ -180,8 +183,9 @@ def convert_file(
                 has_labels=False,
                 session_id=session_id,
             )
-            # Pseudo-label so training can use this as a supervised signal
-            dummy.targets = rule_est.estimate(dummy)
+            # estimate_baseline() == estimate() + head-motion rules, matching
+            # what training and the live server use as the rule base.
+            dummy.targets = rule_est.estimate_baseline(dummy)
             f.write(json.dumps(dummy.to_dict()) + "\n")
 
     print(f"  [ok] {src.name} -> {out_path.name}  ({len(vecs)} frames)")

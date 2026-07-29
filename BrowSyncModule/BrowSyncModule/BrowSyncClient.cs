@@ -1,142 +1,169 @@
-using Microsoft.Extensions.Logging;
+using System.Buffers;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 
 namespace BrowSyncModule;
 
-// ---------------------------------------------------------------------------
-// JSON contract — mirrors the Python server protocol exactly
-// ---------------------------------------------------------------------------
-
-internal sealed class BrowFrame
-{
-    [JsonPropertyName("type")]
-    public string Type { get; set; } = "";
-
-    [JsonPropertyName("ts")]
-    public double Timestamp { get; set; }
-
-    [JsonPropertyName("outputs")]
-    public BrowOutputs? Outputs { get; set; }
-
-    [JsonPropertyName("mode")]
-    public string Mode { get; set; } = "unknown";
-}
-
-internal sealed class BrowOutputs
-{
-    [JsonPropertyName("BrowInnerUpLeft")]   public float BrowInnerUpLeft   { get; set; }
-    [JsonPropertyName("BrowInnerUpRight")]  public float BrowInnerUpRight  { get; set; }
-    [JsonPropertyName("BrowOuterUpLeft")]   public float BrowOuterUpLeft   { get; set; }
-    [JsonPropertyName("BrowOuterUpRight")]  public float BrowOuterUpRight  { get; set; }
-    [JsonPropertyName("BrowLowererLeft")]   public float BrowLowererLeft   { get; set; }
-    [JsonPropertyName("BrowLowererRight")]  public float BrowLowererRight  { get; set; }
-    [JsonPropertyName("BrowPinchLeft")]     public float BrowPinchLeft     { get; set; }
-    [JsonPropertyName("BrowPinchRight")]    public float BrowPinchRight    { get; set; }
-}
-
-/// <summary>Outgoing frame carrying VRCFT eye/face inputs for server inference.</summary>
-internal sealed class InputFrameMessage
-{
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "frame";
-
-    [JsonPropertyName("ts")]
-    public double Timestamp { get; init; }
-
-    [JsonPropertyName("inputs")]
-    public Dictionary<string, float> Inputs { get; init; } = new();
-}
-
-internal sealed class PingMessage
-{
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "ping";
-}
-
-// ---------------------------------------------------------------------------
-// Connection state
-// ---------------------------------------------------------------------------
-
 internal enum WsConnectionState { Disconnected, Connecting, Connected }
+
+// ---------------------------------------------------------------------------
+// Outbound message envelope (pooled byte buffer + valid length)
+// ---------------------------------------------------------------------------
+
+internal readonly struct OutboundMessage
+{
+    public readonly byte[] Buffer;
+    public readonly int Length;
+    public readonly bool Pooled;
+
+    public OutboundMessage(byte[] buffer, int length, bool pooled)
+    {
+        Buffer = buffer;
+        Length = length;
+        Pooled = pooled;
+    }
+
+    public ReadOnlyMemory<byte> Memory => Buffer.AsMemory(0, Length);
+
+    public void Release()
+    {
+        if (Pooled)
+            ArrayPool<byte>.Shared.Return(Buffer);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // WebSocket client
 // ---------------------------------------------------------------------------
 
 /// <summary>
-/// Maintains a persistent WebSocket connection to the BrowSync Python server.
-///
-/// Outgoing direction: caller enqueues input frames via <see cref="TryEnqueueFrame"/>.
-///   The internal send loop drains the queue and writes to the socket.
-///   Only the latest frame is kept (capacity-1, DropOldest) so stale data
-///   never accumulates across a reconnect cycle.
-///
-/// Incoming direction: the receive loop parses server messages and exposes the
-///   latest brow outputs via <see cref="LatestOutputs"/> and <see cref="LastMode"/>.
-///
-/// All WebSocket writes are serialised through <see cref="_wsSendLock"/> —
-/// concurrent SendAsync on ClientWebSocket is illegal and would throw.
+/// Persistent WebSocket link to the BrowSync Python inference server.
+/// All socket I/O runs on a single background thread; VRCFT's Update thread
+/// only enqueues frames and reads the latest output snapshot.
 /// </summary>
 internal sealed class BrowSyncClient : IDisposable
 {
-    // -- Config --------------------------------------------------------------
-    private readonly Uri      _serverUri;
-    private readonly TimeSpan _reconnectDelay   = TimeSpan.FromSeconds(3);
-    private readonly TimeSpan _pingInterval     = TimeSpan.FromSeconds(5);
-    private readonly int      _receiveBufferSize = 8192;
+    private readonly Uri _serverUri;
+    private readonly TimeSpan _pingInterval = TimeSpan.FromSeconds(5);
+    private readonly TimeSpan _statusInterval = TimeSpan.FromSeconds(10);
+    private readonly int _maxSendIntervalMs;
+    private readonly int _receiveBufferSize = 8192;
 
-    // -- State ---------------------------------------------------------------
-    private volatile BrowOutputs?       _latestOutputs;
-    private volatile WsConnectionState  _state    = WsConnectionState.Disconnected;
-    private volatile string             _lastMode = "disconnected";
+    // Reconnect backoff. A fixed 3s retry hammers the socket for as long as the
+    // server is down, which in practice is "until the user notices"; backing off
+    // to 15s keeps the log readable and the retry cost negligible.
+    private static readonly TimeSpan ReconnectDelayMin = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ReconnectDelayMax = TimeSpan.FromSeconds(15);
+    private TimeSpan _reconnectDelay = ReconnectDelayMin;
+
+    /// <summary>
+    /// How long a brow message stays valid. The server runs a 90Hz clock, so
+    /// 400ms without one means it has stopped producing output even if the
+    /// socket is still open. Mirrors the server's own 0.5s VRCFT input expiry.
+    /// </summary>
+    private const long OutputStaleMs = 400;
+
+    private readonly object _outputLock = new();
+    private BrowOutputValues _latestOutputs;
+    private bool _hasOutputs;
+    private long _lastOutputTick;
+    private string _lastMode = "disconnected";
+
+    private readonly ServerStatus _status = new();
+    private readonly object _statusLock = new();
+
+    private volatile WsConnectionState _state = WsConnectionState.Disconnected;
     private long _framesReceived;
 
     private CancellationTokenSource? _cts;
-    private Thread?                  _thread;
+    private Thread? _thread;
 
-    // Outgoing frame queue: capacity 1, DropOldest so only the freshest frame
-    // is ever in flight. TryWrite is lock-free and non-blocking.
-    private readonly Channel<string> _outChannel = Channel.CreateBounded<string>(
-        new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest }
-    );
+    private readonly Channel<OutboundMessage> _outChannel = Channel.CreateBounded<OutboundMessage>(
+        new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
 
-    // Serialises all WebSocket SendAsync calls — concurrent sends are invalid.
     private readonly SemaphoreSlim _wsSendLock = new(1, 1);
 
-    private static readonly JsonSerializerOptions JsonOpts = new()
+    private long _lastSendTick;
+
+    public WsConnectionState State => _state;
+    public string LastMode => _lastMode;
+    public long FramesReceived => Interlocked.Read(ref _framesReceived);
+    public ServerStatus Status
     {
-        PropertyNameCaseInsensitive = true,
-    };
+        get
+        {
+            lock (_statusLock)
+            {
+                return new ServerStatus
+                {
+                    Mode = _status.Mode,
+                    HeadTracking = _status.HeadTracking,
+                    MicActive = _status.MicActive,
+                    ModelLoaded = _status.ModelLoaded,
+                    CalibrationPhase = _status.CalibrationPhase,
+                    HeadCalibrated = _status.HeadCalibrated,
+                    FramesReceived = FramesReceived,
+                };
+            }
+        }
+    }
 
-    // -- Public interface ----------------------------------------------------
-
-    public BrowOutputs?      LatestOutputs => _latestOutputs;
-    public WsConnectionState State         => _state;
-    public string            LastMode      => _lastMode;
-    public long              FramesReceived => Interlocked.Read(ref _framesReceived);
-
-    public BrowSyncClient(string host = "localhost", int port = 7720)
+    public BrowSyncClient(string host, int port, int maxSendFps = 90)
     {
         _serverUri = new Uri($"ws://{host}:{port}");
+        _maxSendIntervalMs = Math.Max(1, 1000 / Math.Clamp(maxSendFps, 30, 120));
     }
 
     /// <summary>
-    /// Enqueues a JSON frame string for sending on the next send-loop tick.
-    /// Non-blocking; drops the oldest queued frame if the slot is already taken.
-    /// Returns false when the channel is completed (after Dispose).
+    /// Enqueue a tracker frame if connected and send-rate limit allows.
+    /// Drops the oldest queued frame when the socket is busy (capacity 1).
     /// </summary>
-    public bool TryEnqueueFrame(string json) => _outChannel.Writer.TryWrite(json);
+    public void TryEnqueueFrame(TrackerInputs inputs, long timestampMs)
+    {
+        if (_state != WsConnectionState.Connected) return;
+
+        var now = Environment.TickCount64;
+        if (now - _lastSendTick < _maxSendIntervalMs) return;
+        _lastSendTick = now;
+
+        try
+        {
+            var (buffer, length) = InputFrameBuilder.BuildFrameJson(timestampMs, inputs);
+            EnqueueMessage(new OutboundMessage(buffer, length, pooled: true));
+        }
+        catch (Exception ex)
+        {
+            BrowSyncModule.Log?.LogDebug($"[BrowSync] Frame enqueue error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Read the latest brow outputs and mode into caller-owned locals (thread-safe).
+    /// Returns false when no output has arrived yet, or when the most recent one
+    /// is older than <see cref="OutputStaleMs"/> — the caller must then fade the
+    /// brows out rather than keep applying a frozen value.
+    /// </summary>
+    public bool TryGetOutputSnapshot(out BrowOutputValues outputs, out string mode)
+    {
+        lock (_outputLock)
+        {
+            var fresh = _hasOutputs
+                && Environment.TickCount64 - _lastOutputTick <= OutputStaleMs;
+
+            mode = fresh ? _lastMode : "stale";
+            outputs = fresh ? _latestOutputs : BrowOutputValues.Zero;
+            return fresh;
+        }
+    }
 
     public void Start()
     {
-        _cts    = new CancellationTokenSource();
+        _cts = new CancellationTokenSource();
         _thread = new Thread(RunLoop)
         {
-            Name         = "BrowSync-WS",
+            Name = "BrowSync-WS",
             IsBackground = true,
         };
         _thread.Start();
@@ -157,6 +184,16 @@ internal sealed class BrowSyncClient : IDisposable
         _wsSendLock.Dispose();
     }
 
+    private void EnqueueMessage(OutboundMessage msg)
+    {
+        // Release any stale queued frame before replacing (avoids pool leaks with DropOldest)
+        while (_outChannel.Reader.TryRead(out var stale))
+            stale.Release();
+
+        if (!_outChannel.Writer.TryWrite(msg))
+            msg.Release();
+    }
+
     // -- Background loop -----------------------------------------------------
 
     private void RunLoop()
@@ -168,6 +205,10 @@ internal sealed class BrowSyncClient : IDisposable
             try
             {
                 ConnectAndReceive(token).GetAwaiter().GetResult();
+                // A clean return means the link was up and then closed, so the
+                // next attempt should retry promptly rather than inherit the
+                // backoff accumulated by earlier failures.
+                _reconnectDelay = ReconnectDelayMin;
             }
             catch (OperationCanceledException)
             {
@@ -176,17 +217,43 @@ internal sealed class BrowSyncClient : IDisposable
             catch (Exception ex)
             {
                 BrowSyncModule.Log?.LogWarning(
-                    $"[BrowSync] WS error: {ex.Message}. Reconnecting in {_reconnectDelay.TotalSeconds}s...");
+                    $"[BrowSync] WS error: {ex.Message}. Reconnecting in {_reconnectDelay.TotalSeconds:0.#}s...");
             }
 
-            _state         = WsConnectionState.Disconnected;
-            _latestOutputs = null;
+            ClearOutputs();
+            _state = WsConnectionState.Disconnected;
 
             if (!token.IsCancellationRequested)
-                Thread.Sleep(_reconnectDelay);
+            {
+                token.WaitHandle.WaitOne(_reconnectDelay);
+
+                var next = _reconnectDelay.TotalSeconds * 2;
+                _reconnectDelay = TimeSpan.FromSeconds(Math.Min(next, ReconnectDelayMax.TotalSeconds));
+            }
         }
 
         _state = WsConnectionState.Disconnected;
+    }
+
+    private void ClearOutputs()
+    {
+        lock (_outputLock)
+        {
+            _hasOutputs = false;
+            _latestOutputs = BrowOutputValues.Zero;
+            _lastOutputTick = 0;
+            _lastMode = "disconnected";
+        }
+
+        lock (_statusLock)
+        {
+            _status.Mode = "disconnected";
+            _status.HeadTracking = false;
+            _status.MicActive = false;
+            _status.ModelLoaded = false;
+            _status.CalibrationPhase = "unknown";
+            _status.HeadCalibrated = false;
+        }
     }
 
     private async Task ConnectAndReceive(CancellationToken token)
@@ -201,103 +268,133 @@ internal sealed class BrowSyncClient : IDisposable
         _state = WsConnectionState.Connected;
         BrowSyncModule.Log?.LogInformation("[BrowSync] Connected to BrowSync server.");
 
-        // Recalibrate all subsystems on (re)connect so state is clean
-        await SendJsonAsync(ws, """{"type":"recalibrate","target":"all"}""", token);
+        await SendStaticAsync(ws, InputFrameBuilder.RecalibrateAllJson, token);
+        await SendStaticAsync(ws, InputFrameBuilder.GetStatusJson, token);
+        await SendStaticAsync(ws, InputFrameBuilder.GetCalibrationJson, token);
 
-        // Use a linked CTS so we can cancel the remaining tasks promptly
-        // once any one of them finishes (e.g. WS closes, ping timer fires after disconnect).
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-
         using var pingTimer = new PeriodicTimer(_pingInterval);
+        using var statusTimer = new PeriodicTimer(_statusInterval);
 
         var pingTask = PingLoop(ws, pingTimer, linkedCts.Token);
+        var statusTask = StatusPollLoop(ws, statusTimer, linkedCts.Token);
         var recvTask = ReceiveLoop(ws, linkedCts.Token);
         var sendTask = SendLoop(ws, linkedCts.Token);
 
-        // When any loop finishes, cancel the others promptly
-        await Task.WhenAny(pingTask, recvTask, sendTask);
+        await Task.WhenAny(pingTask, statusTask, recvTask, sendTask);
         linkedCts.Cancel();
 
-        // Close the WebSocket cleanly if still open
         if (ws.State == WebSocketState.Open)
         {
             try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None); }
-            catch { /* ignore close errors */ }
+            catch { /* ignore */ }
         }
 
-        await Task.WhenAll(pingTask, recvTask, sendTask);
+        await Task.WhenAll(pingTask, statusTask, recvTask, sendTask);
     }
 
     // -- Loops ---------------------------------------------------------------
 
     private async Task ReceiveLoop(ClientWebSocket ws, CancellationToken token)
     {
-        var buffer = new byte[_receiveBufferSize];
-        var sb     = new StringBuilder();
+        var buffer = ArrayPool<byte>.Shared.Rent(_receiveBufferSize);
 
-        while (ws.State == WebSocketState.Open && !token.IsCancellationRequested)
+        // Messages arrive at the server's 90Hz output rate. Accumulating them as
+        // UTF-8 bytes and handing the raw memory to JsonDocument avoids the two
+        // string allocations per message the StringBuilder path required
+        // (Encoding.UTF8.GetString per fragment, then StringBuilder.ToString),
+        // plus the transcode work — System.Text.Json parses UTF-8 natively.
+        var accumulator = new ArrayBufferWriter<byte>(_receiveBufferSize);
+
+        try
         {
-            sb.Clear();
-            WebSocketReceiveResult result;
-
-            do
+            while (ws.State == WebSocketState.Open && !token.IsCancellationRequested)
             {
-                result = await ws.ReceiveAsync(buffer, token);
+                accumulator.Clear();
+                WebSocketReceiveResult result;
 
-                if (result.MessageType == WebSocketMessageType.Close)
-                    return;
+                do
+                {
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
 
-                sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                    if (result.MessageType == WebSocketMessageType.Close)
+                        return;
+
+                    accumulator.Write(buffer.AsSpan(0, result.Count));
+                }
+                while (!result.EndOfMessage);
+
+                ProcessMessage(accumulator.WrittenMemory);
             }
-            while (!result.EndOfMessage);
-
-            ProcessMessage(sb.ToString());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
     private async Task PingLoop(ClientWebSocket ws, PeriodicTimer timer, CancellationToken token)
     {
-        var pingJson = JsonSerializer.Serialize(new PingMessage());
         try
         {
             while (await timer.WaitForNextTickAsync(token))
             {
                 if (ws.State != WebSocketState.Open) break;
-                await SendJsonAsync(ws, pingJson, token);
+                await SendStaticAsync(ws, InputFrameBuilder.PingJson, token);
             }
         }
         catch (OperationCanceledException) { }
     }
 
-    /// <summary>
-    /// Drains <see cref="_outChannel"/> and writes each frame to the WebSocket.
-    /// Polls every 2ms when the queue is empty to stay responsive without busy-waiting.
-    /// Exits cleanly on cancellation or socket close.
-    /// </summary>
-    private async Task SendLoop(ClientWebSocket ws, CancellationToken token)
+    private async Task StatusPollLoop(ClientWebSocket ws, PeriodicTimer timer, CancellationToken token)
     {
-        while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
+        try
         {
-            if (_outChannel.Reader.TryRead(out var msg))
+            while (await timer.WaitForNextTickAsync(token))
             {
-                await SendJsonAsync(ws, msg, token);
-            }
-            else
-            {
-                try   { await Task.Delay(2, token); }
-                catch (OperationCanceledException) { break; }
+                if (ws.State != WebSocketState.Open) break;
+                await SendStaticAsync(ws, InputFrameBuilder.GetStatusJson, token);
+                await SendStaticAsync(ws, InputFrameBuilder.GetCalibrationJson, token);
             }
         }
+        catch (OperationCanceledException) { }
     }
 
-    // -- Send helper ---------------------------------------------------------
+    private async Task SendLoop(ClientWebSocket ws, CancellationToken token)
+    {
+        try
+        {
+            while (await _outChannel.Reader.WaitToReadAsync(token))
+            {
+                while (_outChannel.Reader.TryRead(out var msg))
+                {
+                    if (ws.State != WebSocketState.Open) break;
+                    try
+                    {
+                        await SendBytesAsync(ws, msg.Memory, token);
+                    }
+                    finally
+                    {
+                        msg.Release();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
 
-    private async Task SendJsonAsync(ClientWebSocket ws, string json, CancellationToken token)
+    // -- Send helpers --------------------------------------------------------
+
+    private async Task SendStaticAsync(ClientWebSocket ws, ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        await SendBytesAsync(ws, bytes, token);
+    }
+
+    private async Task SendBytesAsync(ClientWebSocket ws, ReadOnlyMemory<byte> bytes, CancellationToken token)
     {
         await _wsSendLock.WaitAsync(token);
         try
         {
-            var bytes = Encoding.UTF8.GetBytes(json);
             await ws.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, token);
         }
         finally
@@ -308,25 +405,101 @@ internal sealed class BrowSyncClient : IDisposable
 
     // -- Message processing --------------------------------------------------
 
-    private void ProcessMessage(string json)
+    private void ProcessMessage(ReadOnlyMemory<byte> utf8Json)
     {
         try
         {
-            var frame = JsonSerializer.Deserialize<BrowFrame>(json, JsonOpts);
-            if (frame is null) return;
+            using var doc = JsonDocument.Parse(utf8Json);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var typeEl)) return;
 
-            if (frame.Type == "brow" && frame.Outputs is not null)
+            var type = typeEl.GetString();
+            switch (type)
             {
-                _latestOutputs = frame.Outputs;
-                _lastMode      = frame.Mode;
-                Interlocked.Increment(ref _framesReceived);
+                case "brow":
+                    ProcessBrowMessage(root);
+                    break;
+                case "status":
+                    ProcessStatusMessage(root);
+                    break;
+                case "calibration":
+                    ProcessCalibrationMessage(root);
+                    break;
             }
-            // pong / reset_ack / recalibrate_ack / mode_ack / calibration messages
-            // are intentionally ignored here — add handlers as needed.
         }
         catch (JsonException)
         {
-            // Malformed message — skip silently
+            // Malformed — skip
         }
+    }
+
+    private void ProcessBrowMessage(JsonElement root)
+    {
+        if (!root.TryGetProperty("outputs", out var outputsEl)) return;
+
+        var values = new BrowOutputValues(
+            GetFloat(outputsEl, "BrowInnerUpLeft"),
+            GetFloat(outputsEl, "BrowInnerUpRight"),
+            GetFloat(outputsEl, "BrowOuterUpLeft"),
+            GetFloat(outputsEl, "BrowOuterUpRight"),
+            GetFloat(outputsEl, "BrowLowererLeft"),
+            GetFloat(outputsEl, "BrowLowererRight"),
+            GetFloat(outputsEl, "BrowPinchLeft"),
+            GetFloat(outputsEl, "BrowPinchRight"));
+
+        var mode = root.TryGetProperty("mode", out var modeEl)
+            ? modeEl.GetString() ?? "unknown"
+            : "unknown";
+
+        lock (_outputLock)
+        {
+            _latestOutputs = values;
+            _hasOutputs = true;
+            _lastOutputTick = Environment.TickCount64;
+            _lastMode = mode;
+        }
+
+        lock (_statusLock)
+        {
+            _status.Mode = mode;
+            if (root.TryGetProperty("head_tracking", out var ht))
+                _status.HeadTracking = ht.GetBoolean();
+            if (root.TryGetProperty("mic_active", out var mic))
+                _status.MicActive = mic.GetBoolean();
+        }
+
+        Interlocked.Increment(ref _framesReceived);
+    }
+
+    private void ProcessStatusMessage(JsonElement root)
+    {
+        lock (_statusLock)
+        {
+            if (root.TryGetProperty("mode", out var mode))
+                _status.Mode = mode.GetString() ?? _status.Mode;
+            if (root.TryGetProperty("head_tracking", out var ht))
+                _status.HeadTracking = ht.GetBoolean();
+            if (root.TryGetProperty("mic_active", out var mic))
+                _status.MicActive = mic.GetBoolean();
+            if (root.TryGetProperty("model_loaded", out var ml))
+                _status.ModelLoaded = ml.GetBoolean();
+        }
+    }
+
+    private void ProcessCalibrationMessage(JsonElement root)
+    {
+        lock (_statusLock)
+        {
+            if (root.TryGetProperty("phase", out var phase))
+                _status.CalibrationPhase = phase.GetString() ?? _status.CalibrationPhase;
+            if (root.TryGetProperty("head_calibrated", out var hc))
+                _status.HeadCalibrated = hc.GetBoolean();
+        }
+    }
+
+    private static float GetFloat(JsonElement el, string name)
+    {
+        if (!el.TryGetProperty(name, out var prop)) return 0f;
+        return prop.TryGetSingle(out var f) ? f : (float)prop.GetDouble();
     }
 }

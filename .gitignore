@@ -1,60 +1,141 @@
-# Python bytecode and caches
+# ---------------------------------------------------------------------------
+# BrowSync .gitignore
+#
+# Rule of thumb: if a file is produced BY the project (build output, trained
+# weights, recordings, caches) it does not belong in git. If it is needed TO
+# build the project (source, config templates, vendored SDK references) it does.
+#
+# NOTE: .gitignore only affects files git is NOT already tracking. If something
+# listed here still shows up in `git status`, it was committed before the rule
+# existed. Untrack it without deleting your local copy:
+#     git rm --cached -r <path>
+# ---------------------------------------------------------------------------
+
+# --- Python ----------------------------------------------------------------
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+.Python
+
+# Test / type-checker caches
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Packaging
+build/
+dist/
+sdist/
+wheels/
+*.egg-info/
+*.egg
+MANIFEST
+pip-wheel-metadata/
 
 # Virtual environments
 venv/
 .venv/
 env/
 ENV/
+env.bak/
+venv.bak/
 
-# IDE / editor
-.vscode/
-.vs/
-*.code-workspace
-.history/
+# --- C# / .NET -------------------------------------------------------------
+# Build output. These were tracked historically, which is why every rebuild
+# showed up as a diff: obj/ holds machine-specific absolute paths and NuGet
+# lock state that differ on every machine but the one that committed them.
+[Bb]in/
+[Oo]bj/
+*.pdb
+*.exe
+*.cache
 *.user
 *.suo
-.claude/
+*.userprefs
+.vs/
 
-# OS files
-.DS_Store
-Thumbs.db
-desktop.ini
+# Loose DLLs are build output...
+*.dll
 
-# Logs and dumps
-*.log
-dump.txt
+# ...except the vendored VRCFT assemblies, which are REQUIRED to build the
+# module and are deliberately committed. Negations must come after the rule
+# they override, and cannot rescue a file inside an ignored directory — which
+# is why the bin/obj rules above are directory-scoped, not "*.dll" blanket.
+!BrowSyncModule/BrowSyncModule/libs/*.dll
+!BrowSyncModule/BrowSyncModule/libs/*.config
 
-# Python build / packaging
-build/
-dist/
-*.egg-info/
-*.egg
-
-# C# build output
-BrowSyncModule/**/bin/
-BrowSyncModule/**/obj/
-
-# Model training artifacts
+# --- Trained models --------------------------------------------------------
+# Models ship as GitHub Release assets, not repo contents: they are large,
+# binary, and change on every training run, which bloats clone size permanently.
+# Download the current model from the Releases page into models/.
+models/*.onnx
+models/*.onnx.data
 models/checkpoints/
 *.pt
 *.pth
 *.ckpt
+*.safetensors
 
-# Donated training sessions (local only, never shared)
+# SpeechBrain fetches its pretrained SER weights on first use.
+models/speechbrain_ser/*
+!models/speechbrain_ser/hyperparams.yaml
+
+# --- Training data ---------------------------------------------------------
+# Generated synthetic sessions. Reproducible from generate_synthetic.py with a
+# given --seed, so there is no reason to store them.
+data/sessions/train/
+data/sessions/val/
+
+# Opt-in user recordings. Never commit these: they are other people's data and
+# belong only in the donation dataset they consented to.
 data/sessions/donated/
 
-# build artifacts
-/BrowSyncModule/BrowSyncModule/bin
-/BrowSyncModule/BrowSyncModule/obj
-/BrowSyncModule/BrowSyncModule/bin/Debug/
+# Raw captures and conversion inputs
+data/raw/
+*.jsonl
+*.wav
+*.mp4
 
-# User-specific files
+# --- Runtime output --------------------------------------------------------
+*.log
+logs/
+browsync.log
+dump.txt
+
+# config.json is tracked as a template. Do not commit a real ingest_url or a
+# granted consent block from your own machine.
+
+# --- IDE / editor ----------------------------------------------------------
+.vscode/
+.idea/
+*.code-workspace
+.history/
+*.swp
+*~
+
+# --- Agent / tooling -------------------------------------------------------
+.claude/
+.aider*
+
+# --- OS --------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# --- Scratch ---------------------------------------------------------------
 updates.md
-/data/sessions/train/synthetic_*
-/data/sessions/val/synthetic_*
-/BrowSyncModule/BrowSyncModule/bin
-/logs/
+CUDA_Testing.py
+scratch/
+tmp/

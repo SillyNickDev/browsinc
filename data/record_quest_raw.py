@@ -329,16 +329,18 @@ class QuestRawRecorder:
     def record(self, weights: list, ts_ms: float):
         vec = weights_to_input_vec(weights)
 
-        # Merge mic prosody
+        # Merge mic prosody.
+        # `.latest.to_feature_dict()`, not `get_features()` — the latter does not
+        # exist on MicrophoneProcessor and raised AttributeError on every frame.
         if self._mic is not None:
-            for name, val in self._mic.get_features().items():
+            for name, val in self._mic.latest.to_feature_dict().items():
                 idx = INPUT_INDEX.get(name)
                 if idx is not None:
                     vec[idx] = float(val)
 
-        # Merge head motion
+        # Merge head motion (same fix: HeadMotionTracker exposes `.latest`).
         if self._head is not None:
-            head_arr = self._head.get_features()
+            head_arr = self._head.latest.to_array()
             for i, name in enumerate(HEAD_MOTION_FEATURES):
                 idx = INPUT_INDEX.get(name)
                 if idx is not None:

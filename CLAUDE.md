@@ -48,8 +48,14 @@ python data/synthetic/openface_converter.py --input path/to/output.csv --subject
 
 ### Data collection
 
+**Preferred: record from inside the TUI.** `Ctrl+R` toggles recording while the
+inference server keeps running, so brows keep working on the avatar while data
+is captured. The recorded vector is the exact one inference consumed. Sessions
+land in `data/sessions/donated/`; `D` shares them (after consent), `Shift+D`
+opens the sharing settings.
+
 ```bash
-# Live recorder — runs instead of the inference server, captures via VRCFT module
+# Standalone recorder — runs INSTEAD of the inference server
 python data/record_session.py --subject alice
 
 # Raw OpenXR recorder — reads directly from Quest hardware, bypasses VRCFT
@@ -59,6 +65,19 @@ python data/record_quest_raw.py --subject alice
 # Convert existing raw recordings (WebSocket frame log JSONL or feature CSV) to training sessions
 python data/convert_raw.py raw_recording.jsonl --subject alice
 python data/convert_raw.py path/to/dir/ --subject alice    # batch
+```
+
+### Donation ingest Space
+
+```bash
+# Run the ingest endpoint locally. DRY_RUN validates uploads without storing
+# them, so a deployment can be verified before the write token is attached.
+cd ingest_space && pip install -r requirements.txt
+DRY_RUN=1 RATE_MAX=500 uvicorn app:app --port 7901
+curl localhost:7901/health
+
+# Guard against the Space's duplicated schema constants drifting from schema.py
+python tests/test_ingest_schema_sync.py
 ```
 
 ### C# VRCFT module
@@ -123,9 +142,19 @@ VRCFT data expires after 0.5s. `noise_only` is the only mode where brows are zer
 
 **`inference/smoother.py`** — Per-AU second-order spring-damper with asymmetric attack/decay (raises fast, lowers slow). Parameters are configurable via `config.json` (see Design Constraints).
 
-**`training/train.py`** — `BrowSequenceDataset` precomputes rule estimates for every sequence at construction time and caches them — this avoids rerunning the rule estimator per-sample at training time. Batch size 256, `num_workers=0` (faster on Windows). `BrowSyncLoss` = MSE + temporal smoothness penalty + asymmetric per-output weights (raises 1.3x). Unlabelled frames contribute at 0.25 weight. Config: 60 epochs, LR=3e-4, early stop patience=15.
+**`training/train.py`** — `BrowSequenceDataset` stores each session once as a contiguous normalised array and slices windows on demand (materialising every window duplicated each frame 30x). Each item is a `SEQUENCE_LENGTH + 1` block yielding two temporally consecutive windows. Batch size 256, `num_workers=0` (faster on Windows). `BrowSyncLoss` = MSE + temporal smoothness across those consecutive predictions + residual L2 anchor + asymmetric per-output weights (raises 1.3x). Sample weight comes from `label_source`. Weights are EMA-averaged (with warmup) and the EMA copy is what gets validated and exported. Config: 60 epochs, LR=3e-4, early stop patience=15.
 
-**`TUI/tui.py`** — Textual app embedding the server as an asyncio worker. `InferencePanel` shows mode (color-coded), FPS, per-AU bar meters, source status, and calibration phase. Keys: `q`=quit, `r`=recalibrate head, `d`=donate session to HF Hub, `Ctrl+L`=dev log.
+Training reports validation MAE for the model *and* for the rule baseline on real-labelled frames only. **If the model does not beat the baseline, it should not be served** — the run prints a warning when that happens. `--residual-anchor` raises or lowers the L2 penalty on the residual: higher keeps the model closer to the deterministic baseline and more stable on unfamiliar input.
+
+**`data/session_writer.py`** — `SessionWriter`: the one place a recording becomes a `.jsonl`. Used by both the standalone recorder and the in-server tee, so there is a single definition of a recorded frame. Flushes every 90 frames; a crash costs ~1s, not the session.
+
+**`inference/consent.py`** — `ConsentState` and the disclosure text. `allows_upload` is the single gate every upload path must consult; it requires an explicit grant **and** a matching `CONSENT_VERSION`. Defaults to opt-out and fails closed on unreadable config. Bump `CONSENT_VERSION` whenever what is collected changes — old consent then stops counting until the user is asked again.
+
+**`inference/donation.py`** — `DonationClient`: gzip + POST to the ingest endpoint, bounded retry, no retry on 4xx. Failed uploads stay on disk and retry next launch; successful ones are renamed to `*.uploaded.jsonl` so they are never re-sent. Uploads no token and no free-text — subject tags stay in the local filename only, never in `session_id`.
+
+**`ingest_space/app.py`** — Public FastAPI endpoint deployed as an HF Space. Holds the dataset write token server-side so contributors never need one. Validates every frame (exact lengths, finite, per-feature range) before anything is committed; one bad frame rejects the session. Rate limited per IP. **Duplicates `NUM_INPUTS`/`NUM_BROW_OUTPUTS`/signed-feature indices from `schema.py`** because it deploys independently — `tests/test_ingest_schema_sync.py` guards the drift.
+
+**`TUI/tui.py`** — Textual app embedding the server as an asyncio worker. `InferencePanel` shows mode (color-coded), FPS, per-AU bar meters, source status, and calibration phase. Keys: `q`=quit, `r`=recalibrate head, `m`=recalibrate mic, `g`=reset GRU, `Shift+R`=recalibrate all, `Ctrl+R`=**toggle recording**, `d`=share recordings, `Shift+D`=sharing settings, `Ctrl+L`=dev log. The record indicator sits top-right: dim `○ Record` when idle, blinking `● Recording mm:ss · N frames` when active.
 
 **`BrowSyncModule/BrowSyncModule.cs`** — C# VRCFT plugin (net7.0). Sends current VRCFT eye/face data to the Python server as `frame` messages and writes received brow AUs into `UnifiedTracking.Data.Shapes`. Zeros brows in `noise_only` mode. Uses a capacity-1 `Channel<string>` (DropOldest) for the send queue. VRCFT enum name mismatches: `EyeClosedLeft/Right` → derived from `1 - Openness`; `LipCornerPull` → `MouthCornerPull`; `LipCornerDepressor` → `MouthFrown`; `CheekRaiser` → `CheekSquint`; `LipStretch` → `MouthStretch`.
 
@@ -135,9 +164,20 @@ VRCFT data expires after 0.5s. `noise_only` is the only mode where brows are zer
 
 **Session files** (`data/sessions/{train,val,donated}/`, `.jsonl`): one `BrowFrame` JSON per line.
 ```json
-{"timestamp_ms": 123.4, "inputs": [52 floats], "targets": [8 floats], "has_labels": true, "session_id": "uuid"}
+{"timestamp_ms": 123.4, "inputs": [52 floats], "targets": [8 floats], "has_labels": true, "session_id": "uuid", "label_source": "quest_pro"}
 ```
-Sessions without Quest Pro ground truth have `has_labels: false`; targets are filled by `RuleBasedEstimator` during dataset loading.
+Sessions without ground truth have `has_labels: false`; targets are filled by `RuleBasedEstimator` during dataset loading.
+
+`label_source` records where `targets` came from and sets the training loss weight (`LABEL_SOURCE_WEIGHTS` in `schema.py`). It is optional in the file and back-filled from `has_labels` when absent.
+
+| label_source | weight | meaning |
+|---|---|---|
+| `quest_pro` | 1.00 | hardware ground truth |
+| `openface`  | 0.70 | OpenFace vision-model AU estimates |
+| `synthetic` | 0.50 | procedural ground truth from the synthetic generator |
+| `rule`      | 0.05 | pseudo-label from `RuleBasedEstimator` |
+
+**Rule-labelled frames must never be weighted like real data.** Their `targets` equal the rule baseline by construction, so the loss they induce is minimised by a residual of exactly zero — training on them at full weight teaches the model to predict nothing. The 0.05 weight keeps them as a deliberate "stay near the baseline" anchor.
 
 **WebSocket protocol**:
 - Client → Server: `{"type": "frame", "ts": <ms>, "inputs": {<feature_name>: <value>, ...}}`
@@ -157,10 +197,21 @@ Sessions without Quest Pro ground truth have `has_labels: false`; targets are fi
 ### Design Constraints
 
 - All inputs are z-score normalised using stats embedded in the ONNX file — do not change input scaling without retraining and re-exporting.
-- The GRU residual is scaled by 0.4 before adding to the rule estimate; changing this affects how aggressively the model overrides the rule base.
+- The GRU residual is scaled before being added to the rule estimate (default 0.4; `DEFAULT_RESIDUAL_SCALE` in `gru_model.py`). The value is written into the ONNX metadata at export and read back by the server — never hardcode it at the call site.
+- **The rule baseline is `RuleBasedEstimator.estimate_baseline()`, which is `estimate()` plus `apply_head_motion_rules()`.** Training and serving must both go through it. They used to diverge — head motion contributes up to ~1.0 to the inner brow and was only applied at inference — so residuals were learned against one baseline and applied to another.
+- Use `RuleBasedEstimator(deterministic=True)` for any offline labelling or baseline computation. The default estimator adds time-accumulating procedural noise, so two calls on the same frame disagree; with noise on, `target - baseline` becomes unlearnable jitter.
+- Synthetic ground truth is generated independently of `RuleBasedEstimator` (per-state brow poses in `generate_synthetic.py`). It must stay that way — labelling synthetic data with the rule estimator makes the residual objective degenerate.
+- Synthetic input features must match live distributions: prosody at 10 Hz held between updates, `PitchDelta`/`EnergyDelta` as `(newest - oldest) * 3.0` over a 10-sample history, binary `IsSpeaking`. See the generator docstring.
 - Sequence length is fixed at 30 frames (`SEQUENCE_LENGTH` in `schema.py`); changing it requires retraining.
 - The ONNX model at `models/browsync.onnx` is self-contained (weights in `.data` sidecar); both files must stay together.
+- **The model is not in the repo.** `models/*.onnx*` is gitignored; models ship as GitHub Release assets (`browsync-model.zip`) built by `.github/workflows/release.yml`. A fresh clone has no model and correctly falls back to `rules_only`. Do not commit one — it is large, binary, and changes every training run.
+- The version lives in `browsync_version.py`. The csproj and `module.json` carry their own copies because MSBuild cannot import Python; `.github/workflows/ci.yml` fails the build if the three disagree.
+- Releases are tagged by codename (`Lively-Lodjur`, `Nimble-Näbbdjur`, `Observant-Orm`) — alliterative adjective + Swedish animal, Ubuntu-style, advancing one letter each time. The release workflow parses the version and notes straight out of `CHANGELOG.md`, so the heading format `## v0.3.0 — *Observant Orm*` must be kept exactly.
 - `data/sessions/donated/` is gitignored — it holds opt-in Quest Pro user data for fine-tuning.
-- Smoother parameters (attack/decay hz, stiffness) are configurable per AU via `config.json` in the project root. The server loads it at startup; if absent, compiled defaults are used. Schema: `{"smoother": {"BrowInnerUpLeft": {"attack_hz": 8.0, "decay_hz": 3.0, "stiffness": 80.0, "damping": 0.9}, ...}}`.
+- Smoother parameters are configurable per AU via `config.json` in the project root. The server loads it at startup; if absent, compiled defaults are used. Schema: `{"smoother": {"BrowInnerUpLeft": {"attack_hz": 8.0, "decay_hz": 3.0, "damping": 0.9}, ...}}`. `attack_hz`/`decay_hz` are true natural frequencies (spring constant is `(2*pi*f)^2`). The old `stiffness` key is accepted and ignored — it used to be the only parameter with any effect, because `omega` was computed from the frequencies and then never used.
 - Head motion features live in `[-1, 1]`, not `[0, 1]` — clip/clamp accordingly when generating or processing data.
 - `data/sessions/donated/` is gitignored. `pyopenxr` is an optional dependency (only needed for `record_quest_raw.py`).
+- **Nothing may upload without `ConsentState.load().allows_upload`.** Check it immediately before the network call, not only in the UI — the UI is not the security boundary. Consent defaults to off, is versioned, and fails closed.
+- **No credential belongs on a contributor's machine.** The dataset write token lives only as a Space secret. If a change would require shipping a token, the design is wrong.
+- Anything uploaded is public and permanent. Keep the payload to schema features — never subject names, filenames, or free text. `--subject` is a local filename tag and must not reach `session_id`.
+- `MicrophoneProcessor` and `HeadMotionTracker` expose `.latest` (→ `to_feature_dict()` / `to_array()`). There is no `get_features()`; calling it raised `AttributeError` on every frame and silently broke both recorders for a long time.

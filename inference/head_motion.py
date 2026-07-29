@@ -47,6 +47,15 @@ TRANS_ACCEL_RANGE = 2.0
 
 CALIBRATION_SECONDS    = 2.5
 CALIBRATION_MIN_FRAMES = 30
+
+# A valid HMD pose older than this means head tracking is effectively gone
+# (headset asleep, removed, or SteamVR lost the device).
+POSE_TIMEOUT_SECONDS = 1.0
+
+# Hard ceiling on how long calibration may accumulate before it locks in with
+# whatever samples it has. Without this, a tracker delivering valid poses more
+# slowly than expected could sit in "calibrating" indefinitely.
+CALIBRATION_TIMEOUT_SECONDS = 10.0
 DERIVATIVE_WINDOW      = 5
 
 
@@ -222,8 +231,14 @@ class CalibrationState:
     def add(self, pitch, roll, yaw, ty, tz):
         self.samples.append((pitch, roll, yaw, ty, tz))
 
-    def finalise(self) -> bool:
-        if len(self.samples) < CALIBRATION_MIN_FRAMES:
+    def finalise(self, force: bool = False) -> bool:
+        """
+        Lock in the neutral pose. Returns False if there are not enough samples
+        yet, unless `force` is set — see the calibration timeout in _process().
+        """
+        if not self.samples:
+            return False
+        if len(self.samples) < CALIBRATION_MIN_FRAMES and not force:
             return False
         arr = np.array(self.samples)
         self.neutral_pitch = float(np.median(arr[:, 0]))
@@ -266,6 +281,13 @@ class HeadMotionTracker:
         self._calib:       CalibrationState = CalibrationState()
         self._calib_start: Optional[float]  = None
 
+        # Set to True only once OpenVR hands us a pose that is actually valid.
+        # `_available` alone means "openvr.init() succeeded", which happens as
+        # soon as SteamVR is running — even with the headset asleep on a desk.
+        self._openvr_connected = False
+        self._last_valid_pose:  Optional[float] = None
+        self._warned_no_pose = False
+
     @property
     def latest(self) -> HeadMotionFrame:
         with self._lock:
@@ -273,7 +295,17 @@ class HeadMotionTracker:
 
     @property
     def is_available(self) -> bool:
-        return self._available
+        """
+        True only while valid HMD poses are actually arriving.
+
+        This used to return True the moment openvr.init() succeeded, so with
+        SteamVR running but the headset idle the server believed head tracking
+        was live, fed all-zero head features into the rule base, and reported
+        "calibrating" forever because _process() was never reached.
+        """
+        if not self._openvr_connected or self._last_valid_pose is None:
+            return False
+        return (time.monotonic() - self._last_valid_pose) < POSE_TIMEOUT_SECONDS
 
     @property
     def calibrated(self) -> bool:
@@ -281,8 +313,17 @@ class HeadMotionTracker:
 
     @property
     def settling(self) -> bool:
-        """True while OpenXR is available but calibration is still accumulating samples."""
-        return self._available and not self._calib.complete
+        """True while poses are arriving but calibration is still accumulating."""
+        return self.is_available and not self._calib.complete
+
+    @property
+    def waiting_for_pose(self) -> bool:
+        """
+        SteamVR is up but the HMD is not reporting a valid pose — usually the
+        headset is asleep, off, or not being worn. Distinct from `settling`:
+        no amount of waiting fixes it, so the UI must not show "calibrating".
+        """
+        return self._openvr_connected and not self.is_available
 
     @property
     def ready_in_ms(self) -> int:
@@ -292,6 +333,17 @@ class HeadMotionTracker:
         elapsed = time.monotonic() - self._calib_start
         remaining = CALIBRATION_SECONDS - elapsed
         return max(0, int(remaining * 1000))
+
+    @property
+    def status_text(self) -> str:
+        """Human-readable head tracking state for the TUI / get_calibration."""
+        if not self._openvr_connected:
+            return "unavailable"
+        if self.waiting_for_pose:
+            return "waiting for HMD pose"
+        if self._calib.complete:
+            return "calibrated"
+        return "calibrating"
 
     def recalibrate(self):
         self._calib       = CalibrationState()
@@ -336,6 +388,7 @@ class HeadMotionTracker:
             return
 
         self._available = True
+        self._openvr_connected = True
         log.info("[HeadMotion] OpenVR (background mode) connected. Starting HMD pose polling.")
 
         try:
@@ -346,6 +399,8 @@ class HeadMotionTracker:
             except Exception:
                 pass
             self._available = False
+            self._openvr_connected = False
+            self._last_valid_pose  = None
             log.info("[HeadMotion] OpenVR disconnected.")
 
     def _poll_loop(self, vr, openvr):
@@ -370,10 +425,24 @@ class HeadMotionTracker:
                     ty = float(m[1][3])   # Y position (up)
                     tz = float(m[2][3])   # Z position (backward, same sign as OpenXR)
 
+                    if self._last_valid_pose is None:
+                        log.info("[HeadMotion] First valid HMD pose received.")
+                    self._last_valid_pose = t_start
+                    self._warned_no_pose  = False
+
                     frame = self._process(pitch, roll, yaw, ty, tz, t_start)
                     with self._lock:
                         self._latest = frame
                 else:
+                    # Say so once, rather than silently reporting head tracking
+                    # as available while feeding zeros into the rule base.
+                    if not self._warned_no_pose:
+                        self._warned_no_pose = True
+                        log.warning(
+                            "[HeadMotion] SteamVR is running but the HMD is not "
+                            "reporting a valid pose (headset asleep / off / not "
+                            "worn). Head tracking is inactive until it does."
+                        )
                     with self._lock:
                         self._latest = HeadMotionFrame.zero()
 
@@ -394,8 +463,21 @@ class HeadMotionTracker:
                 self._calib_start = t
                 log.info("[HeadMotion] Calibrating — hold head in neutral position...")
             self._calib.add(pitch, roll, yaw, ty, tz)
-            if t - self._calib_start >= CALIBRATION_SECONDS:
-                self._calib.finalise()
+
+            elapsed = t - self._calib_start
+            if elapsed >= CALIBRATION_SECONDS:
+                # finalise() refuses below CALIBRATION_MIN_FRAMES samples and
+                # returns False, leaving `complete` unset — so a low pose rate
+                # left this retrying every frame with no way out and the UI
+                # pinned on "calibrating". After the timeout, lock in with what
+                # we have; a slightly noisier neutral beats never calibrating.
+                if not self._calib.finalise() and elapsed >= CALIBRATION_TIMEOUT_SECONDS:
+                    log.warning(
+                        f"[HeadMotion] Only {len(self._calib.samples)} pose samples "
+                        f"in {elapsed:.1f}s (wanted {CALIBRATION_MIN_FRAMES}). "
+                        "Locking calibration in anyway — head tracking may be noisy."
+                    )
+                    self._calib.finalise(force=True)
             # During settling: emit raw normalized frame (neutral = 0, no velocity history)
             return HeadMotionFrame(
                 pitch=normalise(pitch, PITCH_RANGE_DEG),

@@ -21,6 +21,33 @@ pip install -r requirements.txt
 
 ## Quick Start
 
+### 1. Get the model (optional)
+
+The trained model is **not** in this repository — it ships as a release asset,
+because it is large, binary, and regenerated on every training run.
+
+Download `browsync-model.zip` from the
+[Releases page](https://github.com/SillyNickDev/browsinc/releases) and unzip
+**both** files into `models/`:
+
+```
+models/browsync.onnx
+models/browsync.onnx.data     <- the weights; the .onnx alone will not load
+```
+
+BrowSync runs fine without it — the rule-based estimator drives your brows and
+the server reports mode `rules_only`. The model refines that estimate; it does
+not replace it.
+
+Prefer to build your own? It is fully reproducible:
+
+```bash
+python data/synthetic/generate_synthetic.py --sessions 40 --frames 2700
+python -m training.train
+```
+
+### 2. Run the server
+
 ```bash
 # Default startup (will load the model at start)
 python -m ws_server.server
@@ -50,19 +77,33 @@ The module deliberately only writes brow shapes — it does **not** claim eye tr
 - [VRCFaceTracking](https://github.com/benaclejames/VRCFaceTracking) v5+
 - .NET 7 SDK
 
-### Build and install
+### Install (prebuilt)
+
+Download `browsync-vrcft-module.zip` from the
+[Releases page](https://github.com/SillyNickDev/browsinc/releases) and unzip the
+folder it contains into `%APPDATA%\VRCFaceTracking\CustomLibs\`. You should end
+up with:
+
+```
+%APPDATA%\VRCFaceTracking\CustomLibs\<module-id>\
+    BrowSyncModule.dll
+    module.json
+```
+
+VRCFT 5.x discovers modules by that folder-plus-manifest layout. A bare DLL
+dropped in `CustomLibs\` is **not** picked up.
+
+### Build from source
 
 ```bash
 cd BrowSyncModule
 dotnet build -c Release
 ```
 
-The post-build step automatically copies `BrowSyncModule.dll` to `%APPDATA%\VRCFaceTracking\CustomLibs\`. VRCFT discovers modules there on startup. To install manually, copy the DLL yourself:
-
-```
-BrowSyncModule\bin\Release\net7.0\BrowSyncModule.dll
-  → %APPDATA%\VRCFaceTracking\CustomLibs\BrowSyncModule.dll
-```
+The post-build step deploys to `%APPDATA%\VRCFaceTracking\CustomLibs\<module-id>\`
+automatically, and removes any stale loose `BrowSyncModule.dll` left in
+`CustomLibs\` by older builds — two copies would mean two WebSocket clients
+fighting over the same eight brow shapes.
 
 ### Usage
 
@@ -70,7 +111,7 @@ BrowSyncModule\bin\Release\net7.0\BrowSyncModule.dll
 2. Launch VRCFaceTracking — the module loads automatically and connects to `ws://localhost:7720`
 3. If the server isn't running yet, the module will retry in the background and connect once it's up
 
-The module sends a `reset` on connect to clear the GRU buffer and pings every 5 seconds to keep the connection alive. If the Python server disconnects, brow shapes are zeroed and the module reconnects automatically with a 3-second backoff.
+The module sends a `reset` on connect to clear the GRU buffer and pings every 5 seconds to keep the connection alive. If the Python server disconnects — or stops producing output for 400ms while the socket stays open — brow shapes fade to neutral over 200ms and the module reconnects with exponential backoff (1s → 15s).
 
 > The host and port are hardcoded to `localhost:7720`. If you need to change them, edit `BrowSyncModule.cs` and rebuild.
 

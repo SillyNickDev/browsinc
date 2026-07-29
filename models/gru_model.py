@@ -20,10 +20,16 @@ import torch
 import torch.nn as nn
 from pathlib import Path
 
+from browsync_version import BROWSYNC_VERSION
 from data.schema import (
     NUM_INPUTS, NUM_BROW_OUTPUTS, SEQUENCE_LENGTH,
     BROW_OUTPUTS, ALL_INPUT_FEATURES, NormStats
 )
+
+# How much of the GRU residual is added to the rule baseline. Single source of
+# truth: training reads it from TrainConfig, export writes it into the ONNX
+# metadata, and the server reads it back out. It must never be hardcoded again.
+DEFAULT_RESIDUAL_SCALE = 0.4
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +94,17 @@ class BrowSyncGRU(nn.Module):
             elif "weight" in name and param.dim() == 2:
                 nn.init.xavier_uniform_(param)
 
+        # Zero the final projection so the model starts as an exact no-op:
+        # residual = tanh(0) = 0, and the combined output is precisely the rule
+        # baseline. With Xavier init the untrained model emitted random
+        # residuals of +/-0.4 on top of the baseline, so epoch 0 was strictly
+        # worse than no model at all and early training had to spend capacity
+        # unlearning that. Starting at the baseline means every step the model
+        # takes is a measured improvement over it.
+        final_linear = self.head[-2]
+        nn.init.zeros_(final_linear.weight)
+        nn.init.zeros_(final_linear.bias)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (batch, seq_len, input_size)
@@ -119,7 +136,12 @@ class BrowSyncInference:
     This is what the WebSocket server calls every frame.
     """
 
-    def __init__(self, model: BrowSyncGRU, norm_stats: NormStats, residual_scale: float = 0.4):
+    def __init__(
+        self,
+        model: BrowSyncGRU,
+        norm_stats: NormStats,
+        residual_scale: float = DEFAULT_RESIDUAL_SCALE,
+    ):
         self.model = model
         self.norm_stats = norm_stats
         self.residual_scale = residual_scale  # how much the ML residual contributes
@@ -127,6 +149,7 @@ class BrowSyncInference:
 
         # Rolling window buffer
         self._buffer = np.zeros((SEQUENCE_LENGTH, NUM_INPUTS), dtype=np.float32)
+        self._primed = False
 
     def push_frame(self, raw_inputs: np.ndarray, rule_estimate: np.ndarray) -> np.ndarray:
         """
@@ -138,9 +161,17 @@ class BrowSyncInference:
         """
         normed = self.norm_stats.normalise(raw_inputs)
 
-        # Shift buffer left and append new frame
-        self._buffer[:-1] = self._buffer[1:]
-        self._buffer[-1] = normed
+        if not self._primed:
+            # Fill the whole window with the first real frame instead of feeding
+            # the GRU 30 frames of zeros. A zero window is "the average person
+            # holding perfectly still", so the model spent the first ~333ms
+            # after every connect or reset reacting to a fabricated transition
+            # from that pose to the user's actual one.
+            self._buffer[:] = normed
+            self._primed = True
+        else:
+            self._buffer[:-1] = self._buffer[1:]
+            self._buffer[-1] = normed
 
         seq = torch.tensor(self._buffer[np.newaxis], dtype=torch.float32)  # (1, seq, feat)
 
@@ -152,6 +183,7 @@ class BrowSyncInference:
 
     def reset_buffer(self):
         self._buffer[:] = 0.0
+        self._primed = False
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +195,7 @@ def export_to_onnx(
     norm_stats: NormStats,
     output_path: Path,
     opset: int = 17,
+    residual_scale: float = DEFAULT_RESIDUAL_SCALE,
 ):
     """
     Export the trained GRU to ONNX with embedded metadata.
@@ -210,8 +243,13 @@ def export_to_onnx(
         entry.key = key
         entry.value = value
 
-    add_meta("browsync_version", "0.1.0")
+    add_meta("browsync_version", BROWSYNC_VERSION)
     add_meta("sequence_length", str(SEQUENCE_LENGTH))
+    # The scale the model was TRAINED with. The server reads this rather than
+    # assuming 0.4 — the constant used to be duplicated in TrainConfig, in
+    # BrowSyncInference, and again in the server's ONNX wrapper, so changing it
+    # in one place silently mis-scaled every residual at inference.
+    add_meta("residual_scale", str(float(residual_scale)))
     add_meta("num_inputs", str(NUM_INPUTS))
     add_meta("num_outputs", str(NUM_BROW_OUTPUTS))
     add_meta("input_features", json.dumps(ALL_INPUT_FEATURES))
@@ -230,10 +268,13 @@ def export_to_onnx(
     return output_path
 
 
-def load_from_onnx_metadata(onnx_path: Path) -> tuple[NormStats, list, list]:
+def load_from_onnx_metadata(onnx_path: Path) -> tuple[NormStats, list, list, float]:
     """
-    Load normalisation stats and feature names from ONNX metadata.
-    Returns (NormStats, input_feature_names, output_feature_names).
+    Load normalisation stats, feature names and residual scale from ONNX metadata.
+    Returns (NormStats, input_feature_names, output_feature_names, residual_scale).
+
+    residual_scale falls back to DEFAULT_RESIDUAL_SCALE for models exported
+    before the key was added.
     """
     import onnx
     model_proto = onnx.load(str(onnx_path))
@@ -245,4 +286,5 @@ def load_from_onnx_metadata(onnx_path: Path) -> tuple[NormStats, list, list]:
     )
     inputs = json.loads(meta["input_features"])
     outputs = json.loads(meta["output_features"])
-    return norm, inputs, outputs
+    residual_scale = float(meta.get("residual_scale", DEFAULT_RESIDUAL_SCALE))
+    return norm, inputs, outputs, residual_scale
