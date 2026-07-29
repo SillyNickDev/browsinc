@@ -28,7 +28,7 @@ jobs:
           python -m pip install --upgrade pip
           # CPU-only torch: the CUDA wheel is several GB and CI never uses a GPU.
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy scipy onnx onnxruntime websockets textual
+          pip install numpy scipy onnx onnxruntime onnxscript websockets textual
 
       - name: Import every module
         # Catches broken imports, bad signatures and syntax errors across the

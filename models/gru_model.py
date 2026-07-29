@@ -15,6 +15,7 @@ names in the model metadata so the C# consumer doesn't need a separate config.
 """
 
 import json
+import sys
 import numpy as np
 import torch
 import torch.nn as nn
@@ -213,6 +214,17 @@ def export_to_onnx(
       4. Clip to [0, 1] and write to VRCFT parameters
     """
     model.eval()
+
+    # torch.onnx.export prints a U+2705 check mark on success, which a stock
+    # Windows cp1252 console cannot encode — the export then dies with
+    # UnicodeEncodeError *after* doing all the work. This guard used to live in
+    # training/train.py, which protected only that one entry point; putting it
+    # here covers every caller.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     dummy_input = torch.zeros(1, SEQUENCE_LENGTH, NUM_INPUTS)
 

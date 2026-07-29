@@ -9,6 +9,11 @@
 torch>=2.12.0
 onnx==1.21.0
 onnxruntime==1.26.0
+# Required by torch.onnx.export. Torch 2.6+ routes export through the dynamo
+# exporter, which imports onnxscript lazily — so a missing install fails only
+# at export time, after a full training run has completed. It was absent here
+# and broke the v0.3.0 release build after 6 minutes of successful training.
+onnxscript>=0.7.0
 
 # Audio / prosody
 librosa==0.10.2

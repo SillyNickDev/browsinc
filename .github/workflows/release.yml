@@ -46,7 +46,28 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy scipy onnx onnxruntime
+          # onnxscript is required by torch.onnx.export (dynamo exporter) and is
+          # imported lazily, so omitting it fails only at export — after the
+          # whole training run has already completed.
+          pip install numpy scipy onnx onnxruntime onnxscript
+
+      - name: Preflight — ONNX export works
+        # Export an untrained model first. torch.onnx.export imports its backend
+        # lazily, so a missing dependency surfaces only at the very end of the
+        # run: v0.3.0's first release build trained successfully for six minutes
+        # and then died on `No module named 'onnxscript'`. This fails in seconds.
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from data.schema import NormStats
+          from models.gru_model import BrowSyncGRU, export_to_onnx
+
+          out = Path(tempfile.mkdtemp()) / "preflight.onnx"
+          export_to_onnx(BrowSyncGRU(), NormStats.identity(), out)
+          assert out.exists(), "export produced no file"
+          print("ONNX export path OK")
+          PY
 
       - name: Generate synthetic training data
         # Fixed seed so the released model is reproducible from the tag alone.
