@@ -170,13 +170,23 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           CODENAME="${TAG//-/ }"
+          export CODENAME
 
           # Pull the section for this codename out of CHANGELOG.md so the release
           # notes and the changelog can never disagree.
-          python - <<PY > release-notes.md
-          import re, sys
+          #
+          # The heredoc delimiter MUST stay quoted ('PY'). Unquoted, bash expands
+          # the script body before Python sees it: the regex contains `$(.*?)`,
+          # which bash ran as command substitution (globbing to `.git .github
+          # .gitignore` and failing with ".git: command not found"), and it also
+          # stripped the backslashes so `[\d.]` became `[d.]` and never matched a
+          # version. Pass values in through the environment, never by
+          # interpolating into the script text.
+          python - <<'PY' > release-notes.md
+          import os, re, sys
+
           text = open("CHANGELOG.md", encoding="utf-8").read()
-          codename = """$CODENAME""".strip()
+          codename = os.environ["CODENAME"].strip()
           pattern = re.compile(
               r"^## (v[\d.]+) — \*" + re.escape(codename) + r"\*\s*$(.*?)(?=^## |\Z)",
               re.M | re.S | re.I,
